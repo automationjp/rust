@@ -1,16 +1,27 @@
 // The qualified helper is available to MIR inlining, but availability alone must not
 // cause us to duplicate the panic path at callers with arbitrary inputs.
-use run_make_support::{rfs, rustc};
+use run_make_support::{rfs, run, run_fail_with_args, rustc};
 
 fn main() {
     rustc().input("guard.rs").crate_type("rlib").opt().run();
     rustc()
         .input("caller.rs")
-        .crate_type("lib")
+        .crate_type("rlib")
         .extern_("guard", "libguard.rlib")
         .opt()
-        .emit("mir")
+        .emit("mir,link")
         .run();
+    rustc()
+        .input("runtime.rs")
+        .extern_("caller", "libcaller.rlib")
+        .library_search_path(".")
+        .opt()
+        .run();
+    run("runtime");
+    for case in ["unbounded", "mask", "remainder", "or", "word", "signed"] {
+        run_fail_with_args("runtime", &[case]).assert_stderr_contains("assertion failed: x <= 255");
+    }
+    run_fail_with_args("runtime", &["lower"]).assert_stderr_contains("assertion failed: x >= 255");
     let mir = rfs::read_to_string("caller.mir");
     let body = |name: &str| {
         mir.split_once(&format!("fn {name}(")).unwrap().1.split_once("\n}").unwrap().0
