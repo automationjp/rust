@@ -19,6 +19,7 @@ use rustc_middle::ty::{
 };
 use rustc_session::config::{DebugInfo, OptLevel};
 use rustc_span::{Spanned, bug};
+use smallvec::{SmallVec, smallvec};
 use tracing::{debug, instrument, trace, trace_span};
 
 use crate::cost_checker::{CostChecker, is_call_like};
@@ -390,7 +391,7 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
         checker.add_function_level_costs();
 
         // Traverse the MIR manually so we can account for the effects of inlining on the CFG.
-        let mut work_list = vec![START_BLOCK];
+        let mut work_list: SmallVec<[BasicBlock; 4]> = smallvec![START_BLOCK];
         let mut visited = DenseBitSet::new_empty(callee_body.basic_blocks.len());
         while let Some(bb) = work_list.pop() {
             if !visited.insert(bb.index()) {
@@ -401,7 +402,6 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
             checker.visit_basic_block_data(bb, blk);
 
             let term = &blk.terminator;
-            let caller_attrs = tcx.codegen_fn_attrs(self.caller_def_id());
             if let TerminatorKind::Drop { ref place, target, unwind, replace: _, drop: _ } =
                 term.kind
             {
@@ -417,8 +417,9 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
                 {
                     work_list.push(unwind);
                 }
-            } else if callee_attrs.instruction_set != caller_attrs.instruction_set
-                && matches!(term.kind, TerminatorKind::InlineAsm { .. })
+            } else if matches!(term.kind, TerminatorKind::InlineAsm { .. })
+                && callee_attrs.instruction_set
+                    != tcx.codegen_fn_attrs(self.caller_def_id()).instruction_set
             {
                 // During the attribute checking stage we allow a callee with no
                 // instruction_set assigned to count as compatible with a function that does
@@ -457,11 +458,12 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
     ) {
         self.changed = true;
 
-        let new_calls_count = new_blocks
+        let has_multiple_calls = new_blocks
             .clone()
             .filter(|&bb| is_call_like(&caller_body.basic_blocks[bb].terminator))
-            .count();
-        if new_calls_count > 1 {
+            .nth(1)
+            .is_some();
+        if has_multiple_calls {
             self.top_down_counter += 1;
         }
 

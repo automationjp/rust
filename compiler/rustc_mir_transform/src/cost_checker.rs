@@ -37,11 +37,11 @@ impl<'b, 'tcx> CostChecker<'b, 'tcx> {
     /// and even the full `Inline` doesn't call `visit_body`, so there's nowhere
     /// to put this logic in the visitor.
     pub(super) fn add_function_level_costs(&mut self) {
-        // If the only has one Call (or similar), inlining isn't increasing the total
-        // number of calls, so give extra encouragement to inlining that.
-        if self.callee_body.basic_blocks.iter().filter(|bbd| is_call_like(&bbd.terminator)).count()
-            == 1
-        {
+        // The second call rules out the single-call bonus, regardless of the
+        // remaining blocks.
+        let mut calls =
+            self.callee_body.basic_blocks.iter().filter(|bbd| is_call_like(&bbd.terminator));
+        if calls.next().is_some() && calls.next().is_none() {
             self.bonus += CALL_PENALTY;
         }
     }
