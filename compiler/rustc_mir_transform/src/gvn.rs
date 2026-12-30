@@ -1475,6 +1475,21 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         let a = as_bits(lhs).map_or(Right(lhs), Left);
         let b = as_bits(rhs).map_or(Right(rhs), Left);
 
+        // For unsigned integers x & mask is in 0..=mask, even for non-contiguous masks.
+        let masked_below = |index, limit, inclusive| {
+            if !matches!(lhs_ty.kind(), ty::Uint(_)) {
+                return false;
+            }
+            let Value::BinaryOp(BinOp::BitAnd, x, y) = self.get(index) else {
+                return false;
+            };
+            [y, x].into_iter().any(|i| {
+                let Value::Constant { value, .. } = self.get(i) else { return false };
+                let Some(mask) = value.try_to_bits(layout.size) else { return false };
+                mask < limit || (inclusive && mask == limit)
+            })
+        };
+
         let result = match (op, a, b) {
             // Neutral elements.
             (
@@ -1560,6 +1575,18 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 if a == b && matches!(lhs_ty.kind(), ty::Int(_) | ty::Uint(_)) =>
             {
                 self.insert_bool(matches!(op, BinOp::Le | BinOp::Ge))
+            }
+            (BinOp::Lt | BinOp::Le, Right(v), Left(limit))
+            | (BinOp::Gt | BinOp::Ge, Left(limit), Right(v))
+                if masked_below(v, limit, matches!(op, BinOp::Le | BinOp::Ge)) =>
+            {
+                self.insert_bool(true)
+            }
+            (BinOp::Gt | BinOp::Ge, Right(v), Left(limit))
+            | (BinOp::Lt | BinOp::Le, Left(limit), Right(v))
+                if masked_below(v, limit, matches!(op, BinOp::Lt | BinOp::Gt)) =>
+            {
+                self.insert_bool(false)
             }
             // Comparison:
             // - if both operands can be computed as bits, just compare the bits;
