@@ -650,7 +650,9 @@ fn try_inlining<'tcx, I: Inliner<'tcx>>(
         && callsite.callee.args.non_erasable_generics().next().is_none()
         && let Some(limit) = crate::cross_crate_inline::guarded_cast_limit(tcx, callee_body)
         && !crate::cross_crate_inline::bounded_argument(
-            &caller_body[callsite.block],
+            tcx,
+            caller_body,
+            callsite.block,
             &arg.node,
             limit,
         )

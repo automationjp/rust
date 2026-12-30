@@ -15,12 +15,21 @@ fn main() {
     let body = |name: &str| {
         mir.split_once(&format!("fn {name}(")).unwrap().1.split_once("\n}").unwrap().0
     };
-    for name in ["swapped", "remainder", "masked"] {
+    for name in [
+        "strict_mask",
+        "reverse_mask",
+        "reverse_remainder",
+        "swapped",
+        "remainder",
+        "masked",
+    ] {
         assert!(body(name).contains("as u8 (IntToInt)"), "{name}\n{mir}");
     }
-    for name in ["unknown", "wider", "wider_remainder", "or_mask"] {
+    for name in ["unknown", "wider", "wider_remainder", "or_mask", "from_word", "from_signed"] {
         assert!(body(name).contains("narrow("), "{name}\n{mir}");
     }
+    assert!(!body("from_byte").contains("narrow("), "{mir}");
+    assert!(body("wrong_direction").contains("lower_bound("), "{mir}");
     assert!(body("lossy").contains("truncate("), "{mir}");
     assert!(body("widening").contains("widen("), "{mir}");
     assert!(body("forbidden").contains("keep("), "{mir}");

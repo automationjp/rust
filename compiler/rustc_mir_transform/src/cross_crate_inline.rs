@@ -176,10 +176,22 @@ pub(super) fn guarded_cast_limit<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> 
     let entry = &body[START_BLOCK];
     let (discr, targets) = entry.terminator.kind.as_switch()?;
     let (0, failure, success) = targets.as_static_if()? else { return None };
-    let (test, Rvalue::BinaryOp(BinOp::Le, operands)) = last_assignment(entry)? else {
+    let (test, Rvalue::BinaryOp(op, operands)) = last_assignment(entry)? else {
         return None;
     };
-    if discr.place()? != *test || operands.0.place()?.as_local()? != arg {
+    let (input, bound) = match op {
+        BinOp::Le | BinOp::Lt => (&operands.0, &operands.1),
+        BinOp::Ge | BinOp::Gt => (&operands.1, &operands.0),
+        _ => return None,
+    };
+    if discr.place()? != *test || input.place()?.as_local()? != arg {
+        return None;
+    }
+    let mut limit = unsigned_bits(bound)?;
+    if matches!(op, BinOp::Lt | BinOp::Gt) {
+        limit = limit.checked_sub(1)?;
+    }
+    if limit != u128::MAX >> (128 - dst_bits) {
         return None;
     }
     let ok = &body[success];
@@ -198,9 +210,7 @@ pub(super) fn guarded_cast_limit<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> 
     if !tcx.is_lang_item(func.const_fn_def()?.0, LangItem::Panic) {
         return None;
     }
-    // An unrelated bound on a lossy cast need not make the panic path cold.
-    let limit = unsigned_bits(&operands.1)?;
-    (limit == u128::MAX >> (128 - dst_bits)).then_some(limit)
+    Some(limit)
 }
 
 fn unsigned_bits(operand: &Operand<'_>) -> Option<u128> {
@@ -227,22 +237,34 @@ fn last_assignment<'a, 'tcx>(
 // A cheap profitability test only. Keep the original MIR, including the
 // panic path, for subsequent optimizations to prove or disprove independently.
 pub(super) fn bounded_argument<'tcx>(
-    block: &BasicBlockData<'tcx>,
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    block: BasicBlock,
     arg: &Operand<'tcx>,
     limit: u128,
 ) -> bool {
     if let Some(value) = unsigned_bits(arg) {
         return value <= limit;
     }
-    let Some((place, Rvalue::BinaryOp(op, operands))) = last_assignment(block) else {
+    let Some((place, rhs)) = last_assignment(&body[block]) else {
         return false;
     };
     if place.as_local().is_none() || arg.place() != Some(*place) {
         return false;
     }
-    let upper = match op {
-        BinOp::BitAnd => unsigned_bits(&operands.1).or_else(|| unsigned_bits(&operands.0)),
-        BinOp::Rem => unsigned_bits(&operands.1).and_then(|n| n.checked_sub(1)),
+    let upper = match rhs {
+        Rvalue::BinaryOp(BinOp::BitAnd, operands) => {
+            unsigned_bits(&operands.1).or_else(|| unsigned_bits(&operands.0))
+        }
+        Rvalue::BinaryOp(BinOp::Rem, operands) => {
+            unsigned_bits(&operands.1).and_then(|n| n.checked_sub(1))
+        }
+        Rvalue::Cast(CastKind::IntToInt, value, _) => {
+            let Some(local) = value.place().and_then(|p| p.as_local()) else { return false };
+            let ty::Uint(src) = body.local_decls[local].ty.kind() else { return false };
+            let width = src.bit_width().unwrap_or_else(|| tcx.data_layout.pointer_size().bits());
+            Some(u128::MAX >> (128 - width))
+        }
         _ => None,
     };
     upper.is_some_and(|n| n <= limit)
