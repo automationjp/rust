@@ -41,6 +41,7 @@ impl<'tcx> crate::MirPass<'tcx> for SsaRangePropagation {
         for &bb in cfg_cache.reverse_postorder(&body.basic_blocks) {
             let data = &mut body.basic_blocks.as_mut_preserves_cfg()[bb];
             range_set.visit_basic_block_data(bb, data);
+            range_set.record_equality(bb, data);
         }
     }
 }
@@ -84,6 +85,47 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
     fn insert_range(&mut self, place: Place<'tcx>, location: Location, range: WrappingRange) {
         assert!(self.is_ssa(place));
         self.ranges.entry(place).or_default().push((location, range));
+    }
+
+    // A switch on the result of an integer comparison also fixes the compared
+    // local on the edge where equality holds. Keep the branch and the original
+    // comparison intact so later passes can use either fact.
+    fn record_equality(&mut self, bb: BasicBlock, data: &BasicBlockData<'tcx>) {
+        let Some((discr, targets)) = data.terminator.kind.as_switch() else { return };
+        let Some((case, hit, miss)) = targets.as_static_if() else { return };
+        let Some((test, Rvalue::BinaryOp(op @ (BinOp::Eq | BinOp::Ne), operands))) =
+            data.statements.last().and_then(|stmt| stmt.kind.as_assign())
+        else {
+            return;
+        };
+        if test.as_local().is_none() || discr.place() != Some(*test) || !self.is_ssa(*test) {
+            return;
+        }
+
+        // Equal integers have identical bits. Equal floats may differ, as with +0.0 and -0.0.
+        let (input, constant) = match operands.as_ref() {
+            (Operand::Copy(input), Operand::Constant(c))
+            | (Operand::Constant(c), Operand::Copy(input)) => (*input, c.const_),
+            _ => return,
+        };
+        let Some(local) = input.as_local() else { return };
+        let ty = self.local_decls[local].ty;
+        if !ty.is_integral()
+            || constant.ty() != ty
+            || !self.is_ssa(input)
+            || self.ssa.num_direct_uses(local) < 2
+        {
+            return;
+        }
+
+        let equal = u128::from(matches!(op, BinOp::Eq));
+        let target = if case == equal { hit } else { miss };
+        if target == bb || target == START_BLOCK || !self.has_unique_predecessor(target) {
+            return;
+        }
+        let Some(value) = constant.try_to_scalar_int() else { return };
+        let bits = value.to_bits(value.size());
+        self.insert_range(input, target.start_location(), WrappingRange { start: bits, end: bits });
     }
 
     /// Get the known range at the location.
