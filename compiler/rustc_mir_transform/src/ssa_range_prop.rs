@@ -218,22 +218,33 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         rhs: &Rvalue<'tcx>,
         location: Location,
     ) -> Option<(Place<'tcx>, WrappingRange, bool)> {
-        let Rvalue::BinaryOp(op @ (BinOp::Rem | BinOp::Div | BinOp::BitAnd), args) = rhs else {
+        let Rvalue::BinaryOp(op, args) = rhs else { return None };
+        if !matches!(op, BinOp::Rem | BinOp::Div | BinOp::BitAnd | BinOp::Shr) {
             return None;
-        };
+        }
         let (input, constant) = match args.as_ref() {
             (Operand::Copy(p), Operand::Constant(c)) => (*p, c.const_),
             (Operand::Constant(c), Operand::Copy(p)) if *op == BinOp::BitAnd => (*p, c.const_),
             _ => return None,
         };
         let ty = self.local_decls[input.as_local()?].ty;
-        if !matches!(ty.kind(), ty::Uint(_)) || constant.ty() != ty || !self.is_ssa(input) {
+        let ty::Uint(src) = ty.kind() else { return None };
+        if !self.is_ssa(input) {
             return None;
         }
         let n = constant.try_to_scalar_int()?;
-        let size = n.size();
+        let size = if *op == BinOp::Shr {
+            // A shift count can have a different integer type than the shifted value.
+            let width =
+                src.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+            rustc_abi::Size::from_bits(width)
+        } else if constant.ty() == ty {
+            n.size()
+        } else {
+            return None;
+        };
         let prior = self.get_range(&input, location).unwrap_or_else(|| WrappingRange::full(size));
-        let (result, unchanged) = index_range(*op, n.to_bits(size), prior)?;
+        let (result, unchanged) = index_range(*op, n.to_bits(n.size()), prior, size.bits())?;
         Some((input, result, unchanged))
     }
 
@@ -293,7 +304,12 @@ fn narrow_range(prior: Option<WrappingRange>, next: WrappingRange) -> Option<Wra
     (start <= end).then_some(WrappingRange { start, end })
 }
 
-fn index_range(op: BinOp, n: u128, input: WrappingRange) -> Option<(WrappingRange, bool)> {
+fn index_range(
+    op: BinOp,
+    n: u128,
+    input: WrappingRange,
+    width: u64,
+) -> Option<(WrappingRange, bool)> {
     let WrappingRange { start, end } = input;
     if start > end {
         return None;
@@ -303,6 +319,11 @@ fn index_range(op: BinOp, n: u128, input: WrappingRange) -> Option<(WrappingRang
         BinOp::Rem => Some((WrappingRange { start: 0, end: n.checked_sub(1)? }, false)),
         BinOp::Div if n != 0 => {
             Some((WrappingRange { start: start / n, end: end / n }, n == 1))
+        }
+        // Never mask an invalid count. Negative signed counts read as unsigned
+        // bits are at least 128, outside every supported left operand width.
+        BinOp::Shr if n < u128::from(width) => {
+            Some((WrappingRange { start: start >> n, end: end >> n }, n == 0))
         }
         BinOp::BitAnd if n.trailing_ones() >= u128::BITS - end.leading_zeros() => {
             Some((input, true))
