@@ -1546,6 +1546,16 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             {
                 self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
             }
+            (BinOp::Lt, _, Left(0)) | (BinOp::Gt, Left(0), _)
+                if matches!(lhs_ty.kind(), ty::Uint(_)) =>
+            {
+                self.insert_bool(false)
+            }
+            (BinOp::Ge, _, Left(0)) | (BinOp::Le, Left(0), _)
+                if matches!(lhs_ty.kind(), ty::Uint(_)) =>
+            {
+                self.insert_bool(true)
+            }
             // Comparison:
             // - if both operands can be computed as bits, just compare the bits;
             // - if we proved that both operands have the same value, we can insert true/false;
