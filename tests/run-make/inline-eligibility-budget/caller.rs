@@ -15,3 +15,7 @@ pub fn many_blocks(x: u32) -> u32 {
 pub fn call(x: u32) -> u32 {
     budget::non_leaf(x)
 }
+
+pub fn consecutive(x: u32) -> u32 {
+    budget::straight(x)
+}

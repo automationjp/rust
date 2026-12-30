@@ -3,7 +3,6 @@ use rustc_attr_ir::{InlineAttr, find_attr};
 use rustc_hir as hir;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::LocalDefId;
-use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mir::*;
 use rustc_middle::query::Providers;
 use rustc_middle::ty::{self, TyCtxt};
@@ -137,33 +136,42 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     // Keep the double budget for closures. Applying the leaf check or a
     // lower threshold here previously grew some binaries by 1-4%.
     let limit = if is_closure { 2 * threshold } else { threshold };
-    // Each block contributes at least its terminator.
-    if mir.basic_blocks.len() > limit {
+    // Charge the mandatory terminator of every block up front so a long
+    // straight-line prefix can exhaust the budget before its first call.
+    let mut statements = mir.basic_blocks.len();
+    if statements > limit {
         return false;
     }
     let allowed_calls = usize::from(
         mir.basic_blocks.len() == 3 && matches!(tcx.sess.opts.optimize, OptLevel::Aggressive),
     );
-    let mut checker =
-        CostChecker { tcx, callee_body: mir, calls: 0, statements: 0, landing_pads: 0, resumes: 0 };
+    let mut checker = CostChecker { tcx, callee_body: mir, calls: 0, landing_pads: 0, resumes: 0 };
 
-    // These counts never decrease. Skip the rest of the body as soon as
-    // even a checked conversion cannot qualify.
-    for (bb, data) in mir.basic_blocks.iter_enumerated() {
-        checker.visit_basic_block_data(bb, data);
-        if checker.statements > limit {
-            return false;
+    for data in mir.basic_blocks.iter() {
+        for statement in &data.statements {
+            match statement.kind {
+                StatementKind::StorageAlloc(_)
+                | StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop => continue,
+                _ => statements += 1,
+            }
+            if statements > limit {
+                return false;
+            }
         }
-        if !is_closure
-            && (checker.calls > allowed_calls || checker.resumes != 0 || checker.landing_pads != 0)
-        {
-            return false;
+
+        // Closures only use the statement budget. Do not query types or
+        // intrinsic attributes to classify their drop and call terminators.
+        if !is_closure {
+            checker.check_terminator(&data.terminator);
+            if checker.calls > allowed_calls || checker.resumes != 0 || checker.landing_pads != 0 {
+                return false;
+            }
         }
     }
 
-    is_closure
-        || checker.calls == 0
-        || (checker.statements == 5 && guarded_cast_limit(tcx, mir).is_some())
+    is_closure || checker.calls == 0 || (statements == 5 && guarded_cast_limit(tcx, mir).is_some())
 }
 
 // Only expose a three-block checked unsigned conversion. The sole call must be
@@ -307,25 +315,12 @@ struct CostChecker<'b, 'tcx> {
     tcx: TyCtxt<'tcx>,
     callee_body: &'b Body<'tcx>,
     calls: usize,
-    statements: usize,
     landing_pads: usize,
     resumes: usize,
 }
 
-impl<'tcx> Visitor<'tcx> for CostChecker<'_, 'tcx> {
-    fn visit_statement(&mut self, statement: &Statement<'tcx>, _: Location) {
-        // Don't count storage statements in the inlining cost.
-        match statement.kind {
-            StatementKind::StorageAlloc(_)
-            | StatementKind::StorageLive(_)
-            | StatementKind::StorageDead(_)
-            | StatementKind::Nop => {}
-            _ => self.statements += 1,
-        }
-    }
-
-    fn visit_terminator(&mut self, terminator: &Terminator<'tcx>, _: Location) {
-        self.statements += 1;
+impl<'tcx> CostChecker<'_, 'tcx> {
+    fn check_terminator(&mut self, terminator: &Terminator<'tcx>) {
         let tcx = self.tcx;
         match &terminator.kind {
             TerminatorKind::Drop { place, unwind, .. } => {

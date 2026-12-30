@@ -23,3 +23,7 @@ pub fn opaque(x: u32) -> u32 {
 pub fn non_leaf(x: u32) -> u32 {
     opaque(x)
 }
+
+pub fn straight(x: u32) -> u32 {
+    ((((((x ^ 1) & 7) | 8) ^ 3) & 15) ^ 2) | 16
+}
