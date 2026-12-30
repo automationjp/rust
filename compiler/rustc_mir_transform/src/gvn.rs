@@ -1475,19 +1475,26 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         let a = as_bits(lhs).map_or(Right(lhs), Left);
         let b = as_bits(rhs).map_or(Right(rhs), Left);
 
-        // For unsigned integers x & mask is in 0..=mask, even for non-contiguous masks.
-        let masked_below = |index, limit, inclusive| {
+        let unsigned_within_limit = |index, limit, inclusive| {
             if !matches!(lhs_ty.kind(), ty::Uint(_)) {
                 return false;
             }
-            let Value::BinaryOp(BinOp::BitAnd, x, y) = self.get(index) else {
-                return false;
+            let bits = |i| {
+                let Value::Constant { value, .. } = self.get(i) else { return None };
+                value.try_to_bits(layout.size)
             };
-            [y, x].into_iter().any(|i| {
-                let Value::Constant { value, .. } = self.get(i) else { return false };
-                let Some(mask) = value.try_to_bits(layout.size) else { return false };
-                mask < limit || (inclusive && mask == limit)
-            })
+            let fits = |max| max < limit || (inclusive && max == limit);
+            match self.get(index) {
+                // Even a non-contiguous mask provides an upper bound.
+                Value::BinaryOp(BinOp::BitAnd, x, y) => {
+                    [y, x].into_iter().filter_map(bits).any(fits)
+                }
+                // Only a known nonzero divisor bounds the remainder.
+                Value::BinaryOp(BinOp::Rem, _, divisor) => {
+                    bits(divisor).and_then(|d| d.checked_sub(1)).is_some_and(fits)
+                }
+                _ => false,
+            }
         };
 
         let result = match (op, a, b) {
@@ -1578,13 +1585,13 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             }
             (BinOp::Lt | BinOp::Le, Right(v), Left(limit))
             | (BinOp::Gt | BinOp::Ge, Left(limit), Right(v))
-                if masked_below(v, limit, matches!(op, BinOp::Le | BinOp::Ge)) =>
+                if unsigned_within_limit(v, limit, matches!(op, BinOp::Le | BinOp::Ge)) =>
             {
                 self.insert_bool(true)
             }
             (BinOp::Gt | BinOp::Ge, Right(v), Left(limit))
             | (BinOp::Lt | BinOp::Le, Left(limit), Right(v))
-                if masked_below(v, limit, matches!(op, BinOp::Lt | BinOp::Gt)) =>
+                if unsigned_within_limit(v, limit, matches!(op, BinOp::Lt | BinOp::Gt)) =>
             {
                 self.insert_bool(false)
             }
