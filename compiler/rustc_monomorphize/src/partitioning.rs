@@ -101,7 +101,7 @@ use std::path::{Path, PathBuf};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_attr_ir::{InlineAttr, Linkage};
 use rustc_data_structures::either::Either;
-use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
+use rustc_data_structures::fx::{FxIndexMap, IndexEntry};
 use rustc_data_structures::sync::{par_join, par_map};
 use rustc_data_structures::unord::{UnordMap, UnordSet};
 use rustc_hir::def::DefKind;
@@ -136,6 +136,7 @@ struct PlacedMonoItems<'tcx> {
     codegen_units: Vec<CodegenUnit<'tcx>>,
 
     internalization_candidates: UnordSet<MonoItem<'tcx>>,
+    has_inlined_items: bool,
 }
 
 // The output CGUs are sorted by name.
@@ -150,7 +151,7 @@ fn partition<'tcx>(
 
     // Place all mono items into a codegen unit. `place_mono_items` is
     // responsible for initializing the CGU size estimates.
-    let PlacedMonoItems { mut codegen_units, internalization_candidates } = {
+    let PlacedMonoItems { mut codegen_units, internalization_candidates, has_inlined_items } = {
         let _prof_timer = tcx.prof.generic_activity("cgu_partitioning_place_items");
         let placed = place_mono_items(cx, mono_items);
 
@@ -164,7 +165,7 @@ fn partition<'tcx>(
     // estimates.
     {
         let _prof_timer = tcx.prof.generic_activity("cgu_partitioning_merge_cgus");
-        merge_codegen_units(cx, &mut codegen_units);
+        merge_codegen_units(cx, &mut codegen_units, has_inlined_items);
         debug_dump(tcx, "MERGE", &codegen_units);
     }
 
@@ -200,7 +201,10 @@ fn place_mono_items<'tcx>(
 ) -> PlacedMonoItems<'tcx> {
     let mut codegen_units = UnordMap::default();
     let is_incremental_build = cx.tcx.sess.opts.incremental.is_some();
+    // Linking dead code skips internalization, so no candidates will be consumed.
+    let collect_candidates = !cx.tcx.sess.link_dead_code();
     let mut internalization_candidates = UnordSet::default();
+    let mut has_inlined_items = false;
 
     // Determine if monomorphizations instantiated in this crate will be made
     // available to downstream crates. This depends on whether we are in
@@ -242,7 +246,7 @@ fn place_mono_items<'tcx>(
             always_export_generics,
         );
 
-        if visibility == Visibility::Hidden && can_be_internalized {
+        if collect_candidates && visibility == Visibility::Hidden && can_be_internalized {
             internalization_candidates.insert(mono_item);
         }
         let size_estimate = mono_item.size_estimate(cx.tcx);
@@ -250,25 +254,11 @@ fn place_mono_items<'tcx>(
         cgu.items_mut()
             .insert(mono_item, MonoItemData { inlined: false, linkage, visibility, size_estimate });
 
-        // Get all inlined items that are reachable from `mono_item` without
-        // going via another root item. This includes drop-glue, functions from
-        // external crates, and local functions the definition of which is
-        // marked with `#[inline]`.
-        let mut reachable_inlined_items = FxIndexSet::default();
-        get_reachable_inlined_items(cx.tcx, mono_item, cx.usage_map, &mut reachable_inlined_items);
-
-        // Add those inlined items. It's possible an inlined item is reachable
-        // from multiple root items within a CGU, which is fine, it just means
-        // the `insert` will be a no-op.
-        for inlined_item in reachable_inlined_items {
-            // This is a CGU-private copy.
-            cgu.items_mut().entry(inlined_item).or_insert_with(|| MonoItemData {
-                inlined: true,
-                linkage: Linkage::Internal,
-                visibility: Visibility::Default,
-                size_estimate: inlined_item.size_estimate(cx.tcx),
-            });
-        }
+        // The recursive traversal only inserts new local copies. Record the
+        // first insertion without a separate scan of every unit's items.
+        let before = cgu.items().len();
+        place_inlined_items(cx.tcx, mono_item, cx.usage_map, cgu);
+        has_inlined_items |= cgu.items().len() != before;
     }
 
     // Always ensure we have at least one CGU; otherwise, if we have a
@@ -285,20 +275,41 @@ fn place_mono_items<'tcx>(
         cgu.compute_size_estimate();
     }
 
-    return PlacedMonoItems { codegen_units, internalization_candidates };
+    return PlacedMonoItems { codegen_units, internalization_candidates, has_inlined_items };
 
-    fn get_reachable_inlined_items<'tcx>(
+    fn place_inlined_items<'tcx>(
         tcx: TyCtxt<'tcx>,
         item: MonoItem<'tcx>,
         usage_map: &UsageMap<'tcx>,
-        visited: &mut FxIndexSet<MonoItem<'tcx>>,
+        cgu: &mut CodegenUnit<'tcx>,
     ) {
         usage_map.for_each_inlined_used_item(tcx, item, |inlined_item| {
-            let is_new = visited.insert(inlined_item);
-            if is_new {
-                get_reachable_inlined_items(tcx, inlined_item, usage_map, visited);
+            // Each CGU needs its own copy, but roots in the same CGU can share
+            // a traversal. Mark the item before descending to break cycles.
+            if let IndexEntry::Vacant(entry) = cgu.items_mut().entry(inlined_item) {
+                entry.insert(MonoItemData {
+                    inlined: true,
+                    linkage: Linkage::Internal,
+                    visibility: Visibility::Default,
+                    size_estimate: inlined_item.size_estimate(tcx),
+                });
+                place_inlined_items(tcx, inlined_item, usage_map, cgu);
             }
         });
+    }
+}
+
+// Restore a stable descending order after changing just one entry. When it
+// grows it follows existing ties on the left. When it shrinks it precedes
+// existing ties on the right.
+fn restore_size_order(cgus: &mut [CodegenUnit<'_>], index: usize) {
+    let size = cgus[index].size_estimate();
+    if index > 0 && cgus[index - 1].size_estimate() < size {
+        let start = cgus[..index].partition_point(|cgu| cgu.size_estimate() >= size);
+        cgus[start..=index].rotate_right(1);
+    } else if index + 1 < cgus.len() && cgus[index + 1].size_estimate() > size {
+        let offset = cgus[index + 1..].partition_point(|cgu| cgu.size_estimate() > size);
+        cgus[index..=index + offset].rotate_left(1);
     }
 }
 
@@ -307,15 +318,15 @@ fn place_mono_items<'tcx>(
 fn merge_codegen_units<'tcx>(
     cx: &PartitioningCx<'_, 'tcx>,
     codegen_units: &mut Vec<CodegenUnit<'tcx>>,
+    has_inlined_items: bool,
 ) {
     assert!(cx.tcx.sess.codegen_units().as_usize() >= 1);
 
     // A sorted order here ensures merging is deterministic.
     assert!(codegen_units.is_sorted_by(|a, b| a.name().as_str() <= b.name().as_str()));
 
-    // This map keeps track of what got merged into what.
-    let mut cgu_contents: UnordMap<Symbol, Vec<Symbol>> =
-        codegen_units.iter().map(|cgu| (cgu.name(), vec![cgu.name()])).collect();
+    // Only merged incremental CGUs need their original module names.
+    let mut cgu_contents: UnordMap<Symbol, Vec<Symbol>> = UnordMap::default();
 
     // If N is the maximum number of CGUs, and the CGUs are sorted from largest
     // to smallest, we repeatedly find which CGU in codegen_units[N..] has the
@@ -332,31 +343,38 @@ fn merge_codegen_units<'tcx>(
     // then at least one of the biggest N will have to grow. codegen_units[N-1]
     // is the smallest of those, and so has the most room to grow.
     let max_codegen_units = cx.tcx.sess.codegen_units().as_usize();
-    while codegen_units.len() > max_codegen_units {
-        // Sort small CGUs to the back.
+    if codegen_units.len() > max_codegen_units {
         codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
-
-        let cgu_dst = &codegen_units[max_codegen_units - 1];
-
-        // Find the CGU that overlaps the most with `cgu_dst`. In the case of a
-        // tie, favour the earlier (bigger) CGU.
-        let mut max_overlap = 0;
+    }
+    while codegen_units.len() > max_codegen_units {
+        // With no local copies all overlap scores are zero, even after
+        // merging. In a tie the first candidate wins. Likewise, the last
+        // remaining candidate never needs a score.
         let mut max_overlap_i = max_codegen_units;
-        for (i, cgu_src) in codegen_units.iter().enumerate().skip(max_codegen_units) {
-            if cgu_src.size_estimate() <= max_overlap {
-                // None of the remaining overlaps can exceed `max_overlap`, so
-                // stop looking.
-                break;
-            }
+        if has_inlined_items && codegen_units.len() - max_codegen_units > 1 {
+            let cgu_dst = &codegen_units[max_codegen_units - 1];
+            let mut max_overlap = 0;
+            for (i, cgu_src) in codegen_units.iter().enumerate().skip(max_codegen_units) {
+                if cgu_src.size_estimate() <= max_overlap {
+                    // None of the remaining overlaps can exceed `max_overlap`.
+                    break;
+                }
 
-            let overlap = compute_inlined_overlap(cgu_dst, cgu_src);
-            if overlap > max_overlap {
-                max_overlap = overlap;
-                max_overlap_i = i;
+                let overlap = compute_inlined_overlap(cgu_dst, cgu_src);
+                if overlap > max_overlap {
+                    max_overlap = overlap;
+                    max_overlap_i = i;
+                }
             }
         }
 
         let mut cgu_src = codegen_units.swap_remove(max_overlap_i);
+        // The old last unit can only move right. Restore its position before
+        // changing the destination, so each repair sees a sorted remainder.
+        let more_merges = codegen_units.len() > max_codegen_units;
+        if more_merges && max_overlap_i < codegen_units.len() {
+            restore_size_order(codegen_units, max_overlap_i);
+        }
         let cgu_dst = &mut codegen_units[max_codegen_units - 1];
 
         // Move the items from `cgu_src` to `cgu_dst`. Some of them may be
@@ -365,10 +383,19 @@ fn merge_codegen_units<'tcx>(
         cgu_dst.items_mut().append(cgu_src.items_mut());
         cgu_dst.compute_size_estimate();
 
-        // Record that `cgu_dst` now contains all the stuff that was in
-        // `cgu_src` before.
-        let mut consumed_cgu_names = cgu_contents.remove(&cgu_src.name()).unwrap();
-        cgu_contents.get_mut(&cgu_dst.name()).unwrap().append(&mut consumed_cgu_names);
+        if cx.tcx.sess.opts.incremental.is_some() {
+            let src_names = cgu_contents.remove(&cgu_src.name());
+            let dst_names =
+                cgu_contents.entry(cgu_dst.name()).or_insert_with(|| vec![cgu_dst.name()]);
+            match src_names {
+                Some(mut names) => dst_names.append(&mut names),
+                None => dst_names.push(cgu_src.name()),
+            }
+        }
+
+        if more_merges {
+            restore_size_order(codegen_units, max_codegen_units - 1);
+        }
     }
 
     // Having multiple CGUs can drastically speed up compilation. But for
@@ -387,14 +414,15 @@ fn merge_codegen_units<'tcx>(
     // the `compiler_builtins` crate sets `codegen-units = 10000` and it's
     // critical they aren't merged. Also, some tests use explicit small values
     // and likewise won't work if small CGUs are merged.
+    // Non-incremental names also require size order, even if no tiny units merge.
+    if cx.tcx.sess.opts.incremental.is_none() {
+        codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
+    }
     while cx.tcx.sess.opts.incremental.is_none()
         && matches!(cx.tcx.sess.codegen_units(), CodegenUnits::Default(_))
         && codegen_units.len() > 1
-        && codegen_units.iter().any(|cgu| cgu.size_estimate() < NON_INCR_MIN_CGU_SIZE)
+        && codegen_units.last().unwrap().size_estimate() < NON_INCR_MIN_CGU_SIZE
     {
-        // Sort small cgus to the back.
-        codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
-
         let mut smallest = codegen_units.pop().unwrap();
         let second_smallest = codegen_units.last_mut().unwrap();
 
@@ -403,8 +431,8 @@ fn merge_codegen_units<'tcx>(
         // unaffected. Recalculate size estimates afterwards.
         second_smallest.items_mut().append(smallest.items_mut());
         second_smallest.compute_size_estimate();
-
-        // Don't update `cgu_contents`, that's only for incremental builds.
+        let merged = codegen_units.len() - 1;
+        restore_size_order(codegen_units, merged);
     }
 
     // Rename the newly merged CGUs.
@@ -414,34 +442,20 @@ fn merge_codegen_units<'tcx>(
         // For CGUs that contain the code of multiple modules because of the
         // merging done above, we use a concatenation of the names of all
         // contained CGUs.
-        let new_cgu_names = UnordMap::from(
-            cgu_contents
-                .items()
-                // This `filter` makes sure we only update the name of CGUs that
-                // were actually modified by merging.
-                .filter(|(_, cgu_contents)| cgu_contents.len() > 1)
-                .map(|(current_cgu_name, cgu_contents)| {
-                    let mut cgu_contents: Vec<&str> =
-                        cgu_contents.iter().map(|s| s.as_str()).collect();
-
-                    // Sort the names, so things are deterministic and easy to
-                    // predict. We are sorting primitive `&str`s here so we can
-                    // use unstable sort.
-                    cgu_contents.sort_unstable();
-
-                    (*current_cgu_name, cgu_contents.join("--"))
-                }),
-        );
-
         for cgu in codegen_units.iter_mut() {
-            if let Some(new_cgu_name) = new_cgu_names.get(&cgu.name()) {
+            // Each merged name is needed once. Keep only this unit's joined
+            // string alive while interning its final name.
+            if let Some(parts) = cgu_contents.remove(&cgu.name()) {
+                let mut names: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
+                names.sort_unstable();
+                let joined = names.join("--");
                 let new_cgu_name = if cx.tcx.sess.opts.unstable_opts.human_readable_cgu_names {
-                    Symbol::intern(&CodegenUnit::shorten_name(new_cgu_name))
+                    Symbol::intern(&CodegenUnit::shorten_name(&joined))
                 } else {
                     // If we don't require CGU names to be human-readable,
                     // we use a fixed length hash of the composite CGU name
                     // instead.
-                    Symbol::intern(&CodegenUnit::mangle_name(new_cgu_name))
+                    Symbol::intern(&CodegenUnit::mangle_name(&joined))
                 };
                 cgu.set_name(new_cgu_name);
             }
@@ -465,7 +479,7 @@ fn merge_codegen_units<'tcx>(
         // CGUs are sorted by name *and* reverse sorted by size. (CGU 0 is the
         // biggest, CGU 1 is the second biggest, etc.)
         //
-        // So first we reverse sort by size. Then we generate the names with
+        // We already sorted by descending size. Generate the names with
         // zero-padded suffixes, which means they are automatically sorted by
         // names. The numeric suffix width depends on the number of CGUs, which
         // is always greater than zero:
@@ -476,7 +490,6 @@ fn merge_codegen_units<'tcx>(
         //
         // If we didn't zero-pad the sorted-by-name order would be `XYZ-cgu.0`,
         // `XYZ-cgu.1`, `XYZ-cgu.10`, `XYZ-cgu.11`, ..., `XYZ-cgu.2`, etc.
-        codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
         let num_digits = codegen_units.len().ilog10() as usize + 1;
         for (index, cgu) in codegen_units.iter_mut().enumerate() {
             // Note: `WorkItem::short_description` depends on this name ending
@@ -518,6 +531,11 @@ fn internalize_symbols<'tcx>(
     codegen_units: &mut [CodegenUnit<'tcx>],
     internalization_candidates: UnordSet<MonoItem<'tcx>>,
 ) {
+    // Avoid building the placement map for units containing only exports and local copies.
+    if internalization_candidates.is_empty() {
+        return;
+    }
+
     /// For symbol internalization, we need to know whether a symbol/mono-item
     /// is used from outside the codegen unit it is defined in. This type is
     /// used to keep track of that.

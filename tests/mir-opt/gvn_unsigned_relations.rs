@@ -1,0 +1,77 @@
+//@ test-mir-pass: GVN
+
+// CHECK-LABEL: fn within(
+// CHECK: assert(
+// CHECK: _0 = const true;
+pub fn within(x: u32, n: u32) -> bool {
+    x % n < n
+}
+
+// CHECK-LABEL: fn flipped(
+// CHECK: assert(
+// CHECK: _0 = const false;
+pub fn flipped(x: usize, n: usize) -> bool {
+    n <= x % n
+}
+
+// CHECK-LABEL: fn dividend(
+// CHECK: assert(
+// CHECK: _0 = const false;
+pub fn dividend(x: u64, n: u64) -> bool {
+    x % n > x
+}
+
+// CHECK-LABEL: fn quotient(
+// CHECK: assert(
+// CHECK: _0 = const true;
+pub fn quotient(x: u128, n: u128) -> bool {
+    x / n <= x
+}
+
+// CHECK-LABEL: fn shifted(
+// CHECK: _0 = const true;
+pub fn shifted(x: u64, n: u8) -> bool {
+    x >> n <= x
+}
+
+// CHECK-LABEL: fn masked(
+// CHECK: _0 = const false;
+pub fn masked(x: u16, y: u16) -> bool {
+    (x & y) > y
+}
+
+// CHECK-LABEL: fn set_bits(
+// CHECK: _0 = const true;
+pub fn set_bits(x: u8, y: u8) -> bool {
+    x <= (x | y)
+}
+
+// CHECK-LABEL: fn different_limit(
+// CHECK: _0 = Lt(
+pub fn different_limit(x: u32, n: u32, m: u32) -> bool {
+    x % n < m
+}
+
+// CHECK-LABEL: fn strict_mask(
+// CHECK: _0 = Lt(
+pub fn strict_mask(x: u16, y: u16) -> bool {
+    (x & y) < x
+}
+
+// CHECK-LABEL: fn signed(
+// CHECK: _0 = Lt(
+pub fn signed(x: i32, n: i32) -> bool {
+    x % n < n
+}
+
+// CHECK-LABEL: fn quotient_can_equal(
+// CHECK: _0 = Lt(
+pub fn quotient_can_equal(x: u32, n: u32) -> bool {
+    x / n < x
+}
+
+// CHECK-LABEL: fn wrong_shift(
+// CHECK: _0 = Le(
+pub fn wrong_shift(x: u64, n: u8) -> bool {
+    x << n <= x
+}

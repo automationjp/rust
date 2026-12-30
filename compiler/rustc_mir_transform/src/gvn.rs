@@ -154,6 +154,13 @@ impl<'tcx> crate::MirPass<'tcx> for GVN {
             state.visit_basic_block_data(bb, data);
         }
 
+        // Both storage removal and Move-to-Copy rewriting are restricted to
+        // reused locals. Avoid the dataflow fixpoint and the final traversal
+        // if value numbering did not reuse any.
+        if state.reused_locals.is_empty() {
+            return;
+        }
+
         // When emitting storage statements, we want to retain the reused locals' storage statements,
         // as this enables better optimizations. For each local use location, we mark it for storage removal
         // only if it might be uninitialized at that point.
@@ -600,13 +607,14 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 self.ecx.eval_mir_constant(value, DUMMY_SP, None).discard_err()?
             }
             Aggregate(variant, ref fields) => {
-                let fields =
-                    fields.iter().map(|&f| self.eval_to_const(f)).collect::<Option<Vec<_>>>()?;
-                let variant = if ty.ty.is_enum() { Some(variant) } else { None };
+                // Reject unsupported layouts before collecting or evaluating fields.
                 let (BackendRepr::Scalar(..) | BackendRepr::ScalarPair { .. }) = ty.backend_repr
                 else {
                     return None;
                 };
+                let fields =
+                    fields.iter().map(|&f| self.eval_to_const(f)).collect::<Option<Vec<_>>>()?;
+                let variant = if ty.ty.is_enum() { Some(variant) } else { None };
                 let dest = self.ecx.allocate(ty, MemoryKind::Stack).discard_err()?;
                 let variant_dest = if let Some(variant) = variant {
                     self.ecx.project_downcast(&dest, variant).discard_err()?
@@ -787,9 +795,10 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         if let Some(op) = self.evaluated[index] {
             return op;
         }
-        let op = self.eval_to_const_inner(index);
-        self.evaluated[index] = Some(self.arena.alloc(op).as_ref());
-        self.evaluated[index].unwrap()
+        // Cache failures as Some(None) without reserving an OpTy in the arena.
+        let op = self.eval_to_const_inner(index).map(|op| &*self.arena.alloc(op));
+        self.evaluated[index] = Some(op);
+        op
     }
 
     /// Represent the *value* we obtain by dereferencing an `Address` value.
@@ -1475,6 +1484,14 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         let a = as_bits(lhs).map_or(Right(lhs), Left);
         let b = as_bits(rhs).map_or(Right(rhs), Left);
 
+        let unsigned_within_limit = |index, limit, inclusive| {
+            if !matches!(lhs_ty.kind(), ty::Uint(_)) {
+                return false;
+            }
+            self.unsigned_upper_bound(index, layout.size)
+                .is_some_and(|max| max < limit || (inclusive && max == limit))
+        };
+
         let result = match (op, a, b) {
             // Neutral elements.
             (
@@ -1540,16 +1557,133 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             {
                 self.insert_scalar(lhs_ty, Scalar::from_uint(ones, layout.size))
             }
+            // When the divisor exceeds every possible dividend, the quotient
+            // is zero and the remainder is the dividend. This excludes zero divisors.
+            (BinOp::Div | BinOp::Rem, Right(v), Left(divisor))
+                if unsigned_within_limit(v, divisor, false) =>
+            {
+                if op == BinOp::Rem {
+                    v
+                } else {
+                    self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
+                }
+            }
+            // A bound limits the number of significant low bits. A sparse mask
+            // must preserve (or clear) all of them, not just the bound's set bits.
+            (BinOp::BitAnd | BinOp::BitOr, Right(v), Left(mask))
+            | (BinOp::BitAnd | BinOp::BitOr, Left(mask), Right(v))
+                if matches!(lhs_ty.kind(), ty::Uint(_)) =>
+            {
+                let max = self.unsigned_upper_bound(v, layout.size)?;
+                let bits = u128::BITS - max.leading_zeros();
+                if mask.trailing_ones() >= bits {
+                    if op == BinOp::BitAnd {
+                        v
+                    } else {
+                        self.insert_scalar(lhs_ty, Scalar::from_uint(mask, layout.size))
+                    }
+                } else if op == BinOp::BitAnd && mask.trailing_zeros() >= bits {
+                    self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
+                } else {
+                    return None;
+                }
+            }
+            (BinOp::Shr, Right(v), Left(n))
+                if matches!(lhs_ty.kind(), ty::Uint(_))
+                    && n < u128::from(layout.size.bits())
+                    && self.unsigned_upper_bound(v, layout.size)? >> n == 0 =>
+            {
+                self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
+            }
             // Sub/Xor with itself.
             (BinOp::Sub | BinOp::SubWithOverflow | BinOp::SubUnchecked | BinOp::BitXor, a, b)
                 if a == b =>
             {
                 self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
             }
+            (BinOp::AddWithOverflow | BinOp::MulWithOverflow | BinOp::SubWithOverflow, a, b)
+                if matches!(lhs_ty.kind(), ty::Uint(_))
+                    && !matches!((a, b), (Left(_), Left(_))) =>
+            {
+                // Keep the result's value number and let the existing tuple
+                // handling below expose the proven false overflow flag.
+                let upper = |v| match v {
+                    Left(bits) => Some(bits),
+                    Right(index) => self.unsigned_upper_bound(index, layout.size),
+                };
+                let safe = match op {
+                    BinOp::SubWithOverflow => match (a, b) {
+                        (Right(x), Right(y)) => self.unsigned_ordered(y, x, false),
+                        (Left(limit), Right(y)) => unsigned_within_limit(y, limit, true),
+                        _ => false,
+                    },
+                    _ => {
+                        let (x, y) = (upper(a)?, upper(b)?);
+                        let bound = if op == BinOp::AddWithOverflow {
+                            x.checked_add(y)?
+                        } else {
+                            x.checked_mul(y)?
+                        };
+                        bound <= layout.size.unsigned_int_max()
+                    }
+                };
+                if !safe {
+                    return None;
+                }
+                self.insert(lhs_ty, Value::BinaryOp(op.overflowing_to_wrapping()?, lhs, rhs))
+            }
+            (BinOp::Lt, _, Left(0)) | (BinOp::Gt, Left(0), _)
+                if matches!(lhs_ty.kind(), ty::Uint(_)) =>
+            {
+                self.insert_bool(false)
+            }
+            (BinOp::Ge, _, Left(0)) | (BinOp::Le, Left(0), _)
+                if matches!(lhs_ty.kind(), ty::Uint(_)) =>
+            {
+                self.insert_bool(true)
+            }
+            (BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge, a, b)
+                if a == b && matches!(lhs_ty.kind(), ty::Int(_) | ty::Uint(_)) =>
+            {
+                self.insert_bool(matches!(op, BinOp::Le | BinOp::Ge))
+            }
+            (BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge, Right(x), Right(y))
+                if matches!(lhs_ty.kind(), ty::Uint(_)) =>
+            {
+                // The operands must have the same value numbers as in the
+                // producing operation. In particular, i % n need not be < m.
+                let (lo, hi) = if matches!(op, BinOp::Gt | BinOp::Ge) { (y, x) } else { (x, y) };
+                let strict = matches!(op, BinOp::Lt | BinOp::Gt);
+                if self.unsigned_ordered(lo, hi, strict) {
+                    self.insert_bool(true)
+                } else if self.unsigned_ordered(hi, lo, !strict) {
+                    self.insert_bool(false)
+                } else {
+                    return None;
+                }
+            }
+            (BinOp::Lt | BinOp::Le, Right(v), Left(limit))
+            | (BinOp::Gt | BinOp::Ge, Left(limit), Right(v))
+                if unsigned_within_limit(v, limit, matches!(op, BinOp::Le | BinOp::Ge)) =>
+            {
+                self.insert_bool(true)
+            }
+            (BinOp::Gt | BinOp::Ge, Right(v), Left(limit))
+            | (BinOp::Lt | BinOp::Le, Left(limit), Right(v))
+                if unsigned_within_limit(v, limit, matches!(op, BinOp::Lt | BinOp::Gt)) =>
+            {
+                self.insert_bool(false)
+            }
+            (BinOp::Eq | BinOp::Ne, Right(v), Left(limit))
+            | (BinOp::Eq | BinOp::Ne, Left(limit), Right(v))
+                if limit != 0 && unsigned_within_limit(v, limit, false) =>
+            {
+                self.insert_bool(op == BinOp::Ne)
+            }
             // Comparison:
             // - if both operands can be computed as bits, just compare the bits;
             // - if we proved that both operands have the same value, we can insert true/false;
-            // - otherwise, do nothing, as we do not try to prove inequality.
+            // - otherwise, leave the comparison unchanged.
             (BinOp::Eq, Left(a), Left(b)) => self.insert_bool(a == b),
             (BinOp::Eq, a, b) if a == b => self.insert_bool(true),
             (BinOp::Ne, Left(a), Left(b)) => self.insert_bool(a != b),
@@ -1564,6 +1698,50 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         } else {
             Some(result)
         }
+    }
+
+    // Inspect one producer only. The caller checks that its result is unsigned.
+    fn unsigned_upper_bound(&self, index: VnIndex, size: Size) -> Option<u128> {
+        let bits = |i| {
+            let Value::Constant { value, .. } = self.get(i) else { return None };
+            let scalar = value.try_to_scalar_int()?;
+            Some(scalar.to_bits(scalar.size()))
+        };
+        match self.get(index) {
+            // Even a non-contiguous mask provides an upper bound.
+            Value::BinaryOp(BinOp::BitAnd, x, y) => bits(y).or_else(|| bits(x)),
+            Value::BinaryOp(BinOp::Rem, _, divisor) => bits(divisor)?.checked_sub(1),
+            Value::BinaryOp(BinOp::Div, _, divisor) => {
+                size.unsigned_int_max().checked_div(bits(divisor)?)
+            }
+            Value::BinaryOp(BinOp::Shr, _, amount) => {
+                // Shift counts can have a different width and signedness.
+                let n = bits(amount)?;
+                (n < u128::from(size.bits())).then(|| size.unsigned_int_max() >> n)
+            }
+            Value::Cast { kind: CastKind::IntToInt, value } => {
+                let width = self.unsigned_width(self.ty(value))?;
+                (width < size.bits()).then(|| u128::MAX >> (128 - width))
+            }
+            _ => None,
+        }
+    }
+
+    fn unsigned_ordered(&self, lo: VnIndex, hi: VnIndex, strict: bool) -> bool {
+        match self.get(lo) {
+            // Reaching the result implies the divisor was nonzero. Its
+            // preceding Assert is independent of this comparison.
+            Value::BinaryOp(BinOp::Rem, _, divisor) if divisor == hi => true,
+            _ if strict => false,
+            Value::BinaryOp(BinOp::Rem | BinOp::Div | BinOp::Shr, x, _) if x == hi => true,
+            Value::BinaryOp(BinOp::BitAnd, x, y) if x == hi || y == hi => true,
+            _ => matches!(self.get(hi), Value::BinaryOp(BinOp::BitOr, x, y) if x == lo || y == lo),
+        }
+    }
+
+    fn unsigned_width(&self, ty: Ty<'tcx>) -> Option<u64> {
+        let ty::Uint(uint) = ty.kind() else { return None };
+        Some(uint.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits()))
     }
 
     fn simplify_cast(
@@ -1640,6 +1818,17 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             if let Value::Cast { kind: inner_kind, value: inner_value } = self.get(value) {
                 let inner_from = self.ty(inner_value);
                 let new_kind = match (inner_kind, kind) {
+                    // Unsigned casts zero-extend or truncate. The intermediate
+                    // must retain every source bit needed by the final cast.
+                    (IntToInt, IntToInt)
+                        if let (Some(src), Some(mid), Some(dst)) = (
+                            self.unsigned_width(inner_from),
+                            self.unsigned_width(from),
+                            self.unsigned_width(to),
+                        ) && mid >= src.min(dst) =>
+                    {
+                        Some(IntToInt)
+                    }
                     // Even if there's a narrowing cast in here that's fine, because
                     // things like `*mut [i32] -> *mut i32 -> *const i32` and
                     // `*mut [i32] -> *const [i32] -> *const i32` can skip the middle in MIR.
