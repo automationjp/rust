@@ -293,6 +293,20 @@ fn place_mono_items<'tcx>(
     }
 }
 
+// Restore a stable descending order after changing just one entry. When it
+// grows it follows existing ties on the left. When it shrinks it precedes
+// existing ties on the right.
+fn restore_size_order(cgus: &mut [CodegenUnit<'_>], index: usize) {
+    let size = cgus[index].size_estimate();
+    if index > 0 && cgus[index - 1].size_estimate() < size {
+        let start = cgus[..index].partition_point(|cgu| cgu.size_estimate() >= size);
+        cgus[start..=index].rotate_right(1);
+    } else if index + 1 < cgus.len() && cgus[index + 1].size_estimate() > size {
+        let offset = cgus[index + 1..].partition_point(|cgu| cgu.size_estimate() > size);
+        cgus[index..=index + offset].rotate_left(1);
+    }
+}
+
 // This function requires the CGUs to be sorted by name on input, and ensures
 // they are sorted by name on return, for deterministic behaviour.
 fn merge_codegen_units<'tcx>(
@@ -322,10 +336,10 @@ fn merge_codegen_units<'tcx>(
     // then at least one of the biggest N will have to grow. codegen_units[N-1]
     // is the smallest of those, and so has the most room to grow.
     let max_codegen_units = cx.tcx.sess.codegen_units().as_usize();
-    while codegen_units.len() > max_codegen_units {
-        // Sort small CGUs to the back.
+    if codegen_units.len() > max_codegen_units {
         codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
-
+    }
+    while codegen_units.len() > max_codegen_units {
         let cgu_dst = &codegen_units[max_codegen_units - 1];
 
         // Find the CGU that overlaps the most with `cgu_dst`. In the case of a
@@ -347,6 +361,12 @@ fn merge_codegen_units<'tcx>(
         }
 
         let mut cgu_src = codegen_units.swap_remove(max_overlap_i);
+        // The old last unit can only move right. Restore its position before
+        // changing the destination, so each repair sees a sorted remainder.
+        let more_merges = codegen_units.len() > max_codegen_units;
+        if more_merges && max_overlap_i < codegen_units.len() {
+            restore_size_order(codegen_units, max_overlap_i);
+        }
         let cgu_dst = &mut codegen_units[max_codegen_units - 1];
 
         // Move the items from `cgu_src` to `cgu_dst`. Some of them may be
@@ -363,6 +383,10 @@ fn merge_codegen_units<'tcx>(
                 Some(mut names) => dst_names.append(&mut names),
                 None => dst_names.push(cgu_src.name()),
             }
+        }
+
+        if more_merges {
+            restore_size_order(codegen_units, max_codegen_units - 1);
         }
     }
 
@@ -382,14 +406,15 @@ fn merge_codegen_units<'tcx>(
     // the `compiler_builtins` crate sets `codegen-units = 10000` and it's
     // critical they aren't merged. Also, some tests use explicit small values
     // and likewise won't work if small CGUs are merged.
+    // Non-incremental names also require size order, even if no tiny units merge.
+    if cx.tcx.sess.opts.incremental.is_none() {
+        codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
+    }
     while cx.tcx.sess.opts.incremental.is_none()
         && matches!(cx.tcx.sess.codegen_units(), CodegenUnits::Default(_))
         && codegen_units.len() > 1
-        && codegen_units.iter().any(|cgu| cgu.size_estimate() < NON_INCR_MIN_CGU_SIZE)
+        && codegen_units.last().unwrap().size_estimate() < NON_INCR_MIN_CGU_SIZE
     {
-        // Sort small cgus to the back.
-        codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
-
         let mut smallest = codegen_units.pop().unwrap();
         let second_smallest = codegen_units.last_mut().unwrap();
 
@@ -398,6 +423,8 @@ fn merge_codegen_units<'tcx>(
         // unaffected. Recalculate size estimates afterwards.
         second_smallest.items_mut().append(smallest.items_mut());
         second_smallest.compute_size_estimate();
+        let merged = codegen_units.len() - 1;
+        restore_size_order(codegen_units, merged);
     }
 
     // Rename the newly merged CGUs.
@@ -444,7 +471,7 @@ fn merge_codegen_units<'tcx>(
         // CGUs are sorted by name *and* reverse sorted by size. (CGU 0 is the
         // biggest, CGU 1 is the second biggest, etc.)
         //
-        // So first we reverse sort by size. Then we generate the names with
+        // We already sorted by descending size. Generate the names with
         // zero-padded suffixes, which means they are automatically sorted by
         // names. The numeric suffix width depends on the number of CGUs, which
         // is always greater than zero:
@@ -455,7 +482,6 @@ fn merge_codegen_units<'tcx>(
         //
         // If we didn't zero-pad the sorted-by-name order would be `XYZ-cgu.0`,
         // `XYZ-cgu.1`, `XYZ-cgu.10`, `XYZ-cgu.11`, ..., `XYZ-cgu.2`, etc.
-        codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
         let num_digits = codegen_units.len().ilog10() as usize + 1;
         for (index, cgu) in codegen_units.iter_mut().enumerate() {
             // Note: `WorkItem::short_description` depends on this name ending
