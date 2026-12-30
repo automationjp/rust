@@ -1589,6 +1589,21 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             {
                 self.insert_bool(matches!(op, BinOp::Le | BinOp::Ge))
             }
+            (BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge, Right(x), Right(y))
+                if matches!(lhs_ty.kind(), ty::Uint(_)) =>
+            {
+                // The operands must have the same value numbers as in the
+                // producing operation. In particular, i % n need not be < m.
+                let (lo, hi) = if matches!(op, BinOp::Gt | BinOp::Ge) { (y, x) } else { (x, y) };
+                let strict = matches!(op, BinOp::Lt | BinOp::Gt);
+                if self.unsigned_ordered(lo, hi, strict) {
+                    self.insert_bool(true)
+                } else if self.unsigned_ordered(hi, lo, !strict) {
+                    self.insert_bool(false)
+                } else {
+                    return None;
+                }
+            }
             (BinOp::Lt | BinOp::Le, Right(v), Left(limit))
             | (BinOp::Gt | BinOp::Ge, Left(limit), Right(v))
                 if unsigned_within_limit(v, limit, matches!(op, BinOp::Le | BinOp::Ge)) =>
@@ -1618,6 +1633,18 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             Some(self.insert_tuple(ty, &[result, false_val]))
         } else {
             Some(result)
+        }
+    }
+
+    fn unsigned_ordered(&self, lo: VnIndex, hi: VnIndex, strict: bool) -> bool {
+        match self.get(lo) {
+            // Reaching the result implies the divisor was nonzero. Its
+            // preceding Assert is independent of this comparison.
+            Value::BinaryOp(BinOp::Rem, _, divisor) if divisor == hi => true,
+            _ if strict => false,
+            Value::BinaryOp(BinOp::Rem | BinOp::Div | BinOp::Shr, x, _) if x == hi => true,
+            Value::BinaryOp(BinOp::BitAnd, x, y) if x == hi || y == hi => true,
+            _ => matches!(self.get(hi), Value::BinaryOp(BinOp::BitOr, x, y) if x == lo || y == lo),
         }
     }
 
