@@ -16,7 +16,7 @@ use rustc_data_structures::graph::dominators::Dominators;
 use rustc_middle::mir::basic_blocks::Predecessors;
 use rustc_middle::mir::visit::MutVisitor;
 use rustc_middle::mir::{BasicBlock, Body, Location, Operand, Place, TerminatorKind, *};
-use rustc_middle::ty::{TyCtxt, TypingEnv};
+use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 use rustc_span::DUMMY_SP;
 
 use crate::PassPolicy;
@@ -24,12 +24,30 @@ use crate::ssa::SsaLocals;
 
 pub(super) struct SsaRangePropagation;
 
+// Check terminators first so that bodies with branches need no statement scan.
+// An Assume can introduce a fact even in a single straight-line block.
+fn has_range_source(body: &Body<'_>) -> bool {
+    body.basic_blocks.iter().any(|bb| {
+        matches!(
+            bb.terminator.kind,
+            TerminatorKind::SwitchInt { .. } | TerminatorKind::Assert { .. }
+        )
+    }) || body.basic_blocks.iter().any(|bb| {
+        bb.statements.iter().any(|stmt| {
+            matches!(&stmt.kind, StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(_)))
+        })
+    })
+}
+
 impl<'tcx> crate::MirPass<'tcx> for SsaRangePropagation {
     fn policy(&self, ctx: &crate::PassCtx<'_>) -> PassPolicy {
         PassPolicy::optional(ctx.mir_opt_level() >= 2)
     }
 
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
+        if !has_range_source(body) {
+            return;
+        }
         let typing_env = body.typing_env(tcx);
         let ssa = SsaLocals::new(tcx, body, typing_env);
         let cfg_cache = body.basic_blocks.cfg_cache();
@@ -41,6 +59,7 @@ impl<'tcx> crate::MirPass<'tcx> for SsaRangePropagation {
         for &bb in cfg_cache.reverse_postorder(&body.basic_blocks) {
             let data = &mut body.basic_blocks.as_mut_preserves_cfg()[bb];
             range_set.visit_basic_block_data(bb, data);
+            range_set.record_comparison(bb, data);
         }
     }
 }
@@ -86,14 +105,148 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         self.ranges.entry(place).or_default().push((location, range));
     }
 
+    // Normalize a comparison to "local op constant". Only equality is valid
+    // for signed inputs here: the ranges below are ordered by unsigned bits.
+    fn comparison(&self, rhs: &Rvalue<'tcx>) -> Option<(Place<'tcx>, BinOp, u128, u128)> {
+        let Rvalue::BinaryOp(op, operands) = rhs else { return None };
+        if !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
+            return None;
+        }
+        let (input, constant, op) = match operands.as_ref() {
+            (Operand::Copy(input), Operand::Constant(c)) => (*input, c.const_, *op),
+            (Operand::Constant(c), Operand::Copy(input)) => {
+                let swapped = match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    _ => *op,
+                };
+                (*input, c.const_, swapped)
+            }
+            _ => return None,
+        };
+        let local = input.as_local()?;
+        let ty = self.local_decls[local].ty;
+        if !(matches!(ty.kind(), ty::Uint(_))
+            || (ty.is_integral() && matches!(op, BinOp::Eq | BinOp::Ne)))
+            || constant.ty() != ty
+            || !self.is_ssa(input)
+            || self.ssa.num_direct_uses(local) < 2
+        {
+            return None;
+        }
+        let value = constant.try_to_scalar_int()?;
+        Some((input, op, value.to_bits(value.size()), value.size().unsigned_int_max()))
+    }
+
+    fn record_comparison(&mut self, bb: BasicBlock, data: &BasicBlockData<'tcx>) {
+        let (discr, expected, hit, miss) = match &data.terminator.kind {
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let Some((case, hit, miss)) = targets.as_static_if() else { return };
+                // A case outside the boolean domain sends both outcomes to the fallback.
+                if case > 1 {
+                    return;
+                }
+                (discr, case != 0, hit, Some(miss))
+            }
+            // An index check establishes a lower bound on the slice length
+            // on success. Never propagate that bound into the unwind path.
+            TerminatorKind::Assert { cond, expected, target, msg, .. }
+                if !msg.is_optional_overflow_check() =>
+            {
+                (cond, *expected, *target, None)
+            }
+            _ => return,
+        };
+        let Some((test, rhs)) = data.statements.last().and_then(|stmt| stmt.kind.as_assign()) else {
+            return;
+        };
+        if test.as_local().is_none() || discr.place() != Some(*test) || !self.is_ssa(*test) {
+            return;
+        }
+        let Some((input, op, bits, max)) = self.comparison(rhs) else { return };
+
+        // Carry the other endpoint through nested guards, e.g. x >= 8 && x < 16.
+        let source = Location { block: bb, statement_index: data.statements.len() };
+        let prior = self.get_range(&input, source);
+        // Only record facts for an edge that is the sole entry to its target.
+        let mut record = |outcome: bool, start, end| {
+            let Some(target) = (if outcome == expected { Some(hit) } else { miss }) else {
+                return;
+            };
+            if target != bb
+                && target != START_BLOCK
+                && self.has_unique_predecessor(target)
+                && let Some(range) = narrow_range(prior, WrappingRange { start, end })
+            {
+                self.insert_range(input, target.start_location(), range);
+            }
+        };
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            record(op == BinOp::Eq, bits, bits);
+        } else if let Some((lower, last)) = split_unsigned(op, bits, max) {
+            record(lower, 0, last);
+            record(!lower, last + 1, max);
+        }
+    }
+
+    fn simplify_comparison(&self, rhs: &Rvalue<'tcx>, location: Location) -> Option<bool> {
+        if let Rvalue::BinaryOp(op, operands) = rhs
+            && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+            && let (Operand::Copy(left), Operand::Copy(right)) = operands.as_ref()
+        {
+            // Separate guards on the index and length can imply index < length.
+            let ty = self.local_decls[left.as_local()?].ty;
+            if !matches!(ty.kind(), ty::Uint(_)) || ty != self.local_decls[right.as_local()?].ty {
+                return None;
+            }
+            // Only SSA places are entered into the range map.
+            let a = self.get_range(left, location)?;
+            let b = self.get_range(right, location)?;
+            return test_ranges(*op, a, b);
+        }
+        let (input, op, bits, _) = self.comparison(rhs)?;
+        let range = self.get_range(&input, location)?;
+        test_ranges(op, range, WrappingRange { start: bits, end: bits })
+    }
+
+    // A branch bounding the length and an operation bounding the index can
+    // jointly prove a bounds check, even when neither operand is constant.
+    fn bounded_index(
+        &self,
+        rhs: &Rvalue<'tcx>,
+        location: Location,
+    ) -> Option<(Place<'tcx>, WrappingRange, bool)> {
+        let Rvalue::BinaryOp(op @ (BinOp::Rem | BinOp::Div | BinOp::BitAnd), args) = rhs else {
+            return None;
+        };
+        let (input, constant) = match args.as_ref() {
+            (Operand::Copy(p), Operand::Constant(c)) => (*p, c.const_),
+            (Operand::Constant(c), Operand::Copy(p)) if *op == BinOp::BitAnd => (*p, c.const_),
+            _ => return None,
+        };
+        let ty = self.local_decls[input.as_local()?].ty;
+        if !matches!(ty.kind(), ty::Uint(_)) || constant.ty() != ty || !self.is_ssa(input) {
+            return None;
+        }
+        let n = constant.try_to_scalar_int()?;
+        let size = n.size();
+        let prior = self.get_range(&input, location).unwrap_or_else(|| WrappingRange::full(size));
+        let (result, unchanged) = index_range(*op, n.to_bits(size), prior)?;
+        Some((input, result, unchanged))
+    }
+
     /// Get the known range at the location.
     fn get_range(&self, place: &Place<'tcx>, location: Location) -> Option<WrappingRange> {
         let Some(ranges) = self.ranges.get(place) else {
             return None;
         };
         // FIXME: This should use the intersection of all valid ranges.
-        let (_, range) =
-            ranges.iter().find(|(range_loc, _)| range_loc.dominates(location, &self.dominators))?;
+        let (_, range) = ranges
+            .iter()
+            .rev()
+            .find(|(range_loc, _)| range_loc.dominates(location, &self.dominators))?;
         Some(*range)
     }
 
@@ -119,6 +272,61 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
     }
 }
 
+// Return the outcome on the lower interval and its inclusive endpoint.
+// Omit degenerate splits instead of forming an empty or wrapping interval.
+fn split_unsigned(op: BinOp, bits: u128, max: u128) -> Option<(bool, u128)> {
+    let last = match op {
+        BinOp::Lt | BinOp::Ge => bits.checked_sub(1)?,
+        BinOp::Le | BinOp::Gt if bits < max => bits,
+        _ => return None,
+    };
+    Some((matches!(op, BinOp::Lt | BinOp::Le), last))
+}
+
+fn narrow_range(prior: Option<WrappingRange>, next: WrappingRange) -> Option<WrappingRange> {
+    let Some(old) = prior else { return Some(next) };
+    if old.start > old.end {
+        return Some(next);
+    }
+    let start = old.start.max(next.start);
+    let end = old.end.min(next.end);
+    (start <= end).then_some(WrappingRange { start, end })
+}
+
+fn index_range(op: BinOp, n: u128, input: WrappingRange) -> Option<(WrappingRange, bool)> {
+    let WrappingRange { start, end } = input;
+    if start > end {
+        return None;
+    }
+    match op {
+        BinOp::Rem if end < n => Some((input, true)),
+        BinOp::Rem => Some((WrappingRange { start: 0, end: n.checked_sub(1)? }, false)),
+        BinOp::Div if n != 0 => {
+            Some((WrappingRange { start: start / n, end: end / n }, n == 1))
+        }
+        BinOp::BitAnd if n.trailing_ones() >= u128::BITS - end.leading_zeros() => {
+            Some((input, true))
+        }
+        BinOp::BitAnd => Some((WrappingRange { start: 0, end: n.min(end) }, false)),
+        _ => None,
+    }
+}
+
+fn test_ranges(op: BinOp, a: WrappingRange, b: WrappingRange) -> Option<bool> {
+    if a.start > a.end || b.start > b.end {
+        return None;
+    }
+    match op {
+        BinOp::Eq | BinOp::Ne if a.end < b.start || b.end < a.start => Some(op == BinOp::Ne),
+        BinOp::Eq | BinOp::Ne if a.start == a.end && b.start == b.end => Some(op == BinOp::Eq),
+        BinOp::Lt | BinOp::Ge if a.end < b.start => Some(op == BinOp::Lt),
+        BinOp::Lt | BinOp::Ge if a.start >= b.end => Some(op == BinOp::Ge),
+        BinOp::Le | BinOp::Gt if a.end <= b.start => Some(op == BinOp::Le),
+        BinOp::Le | BinOp::Gt if a.start > b.end => Some(op == BinOp::Gt),
+        _ => None,
+    }
+}
+
 impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
     fn tcx(&self) -> TyCtxt<'tcx> {
         self.tcx
@@ -134,7 +342,34 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
     }
 
     fn visit_statement(&mut self, statement: &mut Statement<'tcx>, location: Location) {
-        self.super_statement(statement, location);
+        if let Some((dest, rhs)) = statement.kind.as_assign_mut()
+            && let Some((input, range, unchanged)) = self.bounded_index(rhs, location)
+        {
+            if unchanged {
+                *rhs = Rvalue::Use(Operand::Copy(input), WithRetag::Yes);
+            }
+            if let Some(local) = dest.as_local()
+                && self.is_ssa(*dest)
+                && self.ssa.num_direct_uses(local) != 0
+            {
+                self.insert_range(*dest, location.successor_within_block(), range);
+            }
+        }
+        if !self.ranges.is_empty() {
+            // Check the relation before operand rewriting loses the SSA local.
+            if let Some((_, rhs)) = statement.kind.as_assign_mut()
+                && let Some(result) = self.simplify_comparison(rhs, location)
+            {
+                let constant = ConstOperand {
+                    span: DUMMY_SP,
+                    user_ty: None,
+                    const_: Const::from_bool(self.tcx, result),
+                };
+                *rhs = Rvalue::Use(Operand::Constant(Box::new(constant)), WithRetag::Yes);
+                return;
+            }
+            self.super_statement(statement, location);
+        }
         match &statement.kind {
             StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(operand))
                 if let Some(place) = operand.place()
@@ -149,7 +384,9 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
     }
 
     fn visit_terminator(&mut self, terminator: &mut Terminator<'tcx>, location: Location) {
-        self.super_terminator(terminator, location);
+        if !self.ranges.is_empty() {
+            self.super_terminator(terminator, location);
+        }
         match &terminator.kind {
             TerminatorKind::Assert { cond, expected, target, msg, .. }
                 if let Some(place) = cond.place()
@@ -172,16 +409,14 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
                     // Reduce the potential compile-time overhead.
                     && targets.all_targets().len() < 16 =>
             {
-                let mut distinct_targets: FxHashMap<BasicBlock, u64> = FxHashMap::default();
-                for (_, target) in targets.iter() {
-                    let targets = distinct_targets.entry(target).or_default();
-                    *targets += 1;
+                let is_bool = place.ty(self.local_decls, self.tcx).ty.is_bool();
+                if is_bool && targets.all_values().iter().any(|val| val.get() > 1) {
+                    return;
                 }
+                // CfgCache records one predecessor per edge, including repeated
+                // switch targets and the fallback. A single incoming edge thus
+                // also guarantees that exactly one case selects this block.
                 for (val, target) in targets.iter() {
-                    if distinct_targets[&target] != 1 {
-                        // FIXME: For multiple targets, the range can be the union of their values.
-                        continue;
-                    }
                     let successor = target.start_location();
                     if self.has_unique_predecessor(successor.block) {
                         assert_ne!(location.block, successor.block);
@@ -193,7 +428,7 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
                 // FIXME: The range for the otherwise target be extend to more types.
                 // For instance, `val` is within the range [4, 1) at the otherwise target of `matches!(val, 1 | 2 | 3)`.
                 let otherwise = targets.otherwise().start_location();
-                if place.ty(self.local_decls, self.tcx).ty.is_bool()
+                if is_bool
                     && let [val] = targets.all_values()
                     && self.has_unique_predecessor(otherwise.block)
                 {

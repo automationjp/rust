@@ -19,6 +19,7 @@ use rustc_middle::ty::{
 };
 use rustc_session::config::{DebugInfo, OptLevel};
 use rustc_span::{Spanned, bug};
+use smallvec::{SmallVec, smallvec};
 use tracing::{debug, instrument, trace, trace_span};
 
 use crate::cost_checker::{CostChecker, is_call_like};
@@ -390,7 +391,7 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
         checker.add_function_level_costs();
 
         // Traverse the MIR manually so we can account for the effects of inlining on the CFG.
-        let mut work_list = vec![START_BLOCK];
+        let mut work_list: SmallVec<[BasicBlock; 4]> = smallvec![START_BLOCK];
         let mut visited = DenseBitSet::new_empty(callee_body.basic_blocks.len());
         while let Some(bb) = work_list.pop() {
             if !visited.insert(bb.index()) {
@@ -398,27 +399,17 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
             }
 
             let blk = &callee_body.basic_blocks[bb];
-            checker.visit_basic_block_data(bb, blk);
+            let drop_cleanup = checker.visit_inline_block(bb, blk);
 
             let term = &blk.terminator;
-            let caller_attrs = tcx.codegen_fn_attrs(self.caller_def_id());
-            if let TerminatorKind::Drop { ref place, target, unwind, replace: _, drop: _ } =
-                term.kind
-            {
+            if let TerminatorKind::Drop { target, .. } = term.kind {
                 work_list.push(target);
-
-                // If the place doesn't actually need dropping, treat it like a regular goto.
-                let ty = callsite.callee.instantiate_mir(
-                    tcx,
-                    ty::EarlyBinder::bind(tcx, place.ty(callee_body, tcx).ty),
-                );
-                if ty.needs_drop(tcx, self.typing_env())
-                    && let UnwindAction::Cleanup(unwind) = unwind
-                {
+                if let Some(unwind) = drop_cleanup {
                     work_list.push(unwind);
                 }
-            } else if callee_attrs.instruction_set != caller_attrs.instruction_set
-                && matches!(term.kind, TerminatorKind::InlineAsm { .. })
+            } else if matches!(term.kind, TerminatorKind::InlineAsm { .. })
+                && callee_attrs.instruction_set
+                    != tcx.codegen_fn_attrs(self.caller_def_id()).instruction_set
             {
                 // During the attribute checking stage we allow a callee with no
                 // instruction_set assigned to count as compatible with a function that does
@@ -457,11 +448,12 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
     ) {
         self.changed = true;
 
-        let new_calls_count = new_blocks
+        let has_multiple_calls = new_blocks
             .clone()
             .filter(|&bb| is_call_like(&caller_body.basic_blocks[bb].terminator))
-            .count();
-        if new_calls_count > 1 {
+            .nth(1)
+            .is_some();
+        if has_multiple_calls {
             self.top_down_counter += 1;
         }
 
@@ -634,6 +626,29 @@ fn try_inlining<'tcx, I: Inliner<'tcx>>(
     let callee_body = try_instance_mir(tcx, callsite.callee.def)?;
     check_inline::is_inline_valid_on_body(tcx, callee_body)?;
     inliner.check_callee_mir_body(callsite, callee_body, callee_attrs)?;
+
+    // Inferred checked conversions can be costly at unbounded callers. Only
+    // the ordinary non-generic case needs this additional profitability check.
+    if callee_body.basic_blocks.len() == 3
+        && matches!(callee_attrs.inline, InlineAttr::None)
+        && !tcx.sess.opts.unstable_opts.hint_mostly_unused
+        && !matches!(
+            tcx.sess.opts.unstable_opts.cross_crate_inline_threshold,
+            rustc_session::config::InliningThreshold::Always
+        )
+        && let [arg] = &args[..]
+        && callsite.callee.args.non_erasable_generics().next().is_none()
+        && let Some(limit) = crate::cross_crate_inline::guarded_cast_limit(tcx, callee_body)
+        && !crate::cross_crate_inline::bounded_argument(
+            tcx,
+            caller_body,
+            callsite.block,
+            &arg.node,
+            limit,
+        )
+    {
+        return Err("checked cast without a known argument bound");
+    }
 
     let Ok(callee_body) = callsite.callee.try_instantiate_mir_and_normalize_erasing_regions(
         tcx,

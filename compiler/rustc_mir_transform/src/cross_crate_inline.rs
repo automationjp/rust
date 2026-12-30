@@ -1,14 +1,13 @@
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_attr_ir::{InlineAttr, find_attr};
 use rustc_hir as hir;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::LocalDefId;
-use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mir::*;
 use rustc_middle::query::Providers;
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_session::config::{InliningThreshold, OptLevel};
 use rustc_span::{bug, sym};
-use smallvec::SmallVec;
 
 use crate::{inline, pass_manager as pm};
 
@@ -69,36 +68,37 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     let reliable_f16 = tcx.sess.config.contains(&(sym::target_has_reliable_f16, None));
     let reliable_f128 = tcx.sess.config.contains(&(sym::target_has_reliable_f128, None));
     if !reliable_f16 || !reliable_f128 {
-        let mut tys: SmallVec<[_; 8]> = Default::default();
-        if is_closure {
+        // FIXME(f16,f128): inline on affected targets to avoid codegen for
+        // unused functions when building `core`. Inspect the existing type
+        // lists directly, including signatures longer than eight types.
+        let unreliable = |ty| {
+            (!reliable_f16 && ty == tcx.types.f16) || (!reliable_f128 && ty == tcx.types.f128)
+        };
+        let needs_inline = if is_closure {
             let closure_ty = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
             match closure_ty.kind() {
                 ty::Closure(_, args) => {
                     let sig = args.as_closure().sig().skip_binder();
-                    tys.extend(sig.inputs()[0].tuple_fields());
-                    tys.push(sig.output());
+                    sig.inputs()[0].tuple_fields().iter().any(unreliable)
+                        || unreliable(sig.output())
                 }
                 ty::Coroutine(_, args) => {
                     let sig = args.as_coroutine().sig();
-                    tys.extend([sig.resume_ty, sig.yield_ty, sig.return_ty]);
+                    [sig.resume_ty, sig.yield_ty, sig.return_ty].into_iter().any(unreliable)
                 }
                 ty::CoroutineClosure(_, args) => {
                     let sig = args.as_coroutine_closure().coroutine_closure_sig().skip_binder();
-                    tys.extend([sig.resume_ty, sig.yield_ty, sig.return_ty]);
-                    tys.extend(sig.tupled_inputs_ty.tuple_fields());
+                    [sig.resume_ty, sig.yield_ty, sig.return_ty].into_iter().any(unreliable)
+                        || sig.tupled_inputs_ty.tuple_fields().iter().any(unreliable)
                 }
                 _ => bug!("expected closure type, got {closure_ty:?}"),
             }
         } else {
             let sig = tcx.fn_sig(def_id).instantiate_identity().skip_norm_wip();
-            tys.extend(sig.inputs_and_output().skip_binder());
-        }
-        for ty in tys {
-            // FIXME(f16,f128): in order to avoid crashes building `core`, inline on targets that
-            // have issues to skip codegen if the function is not used.
-            if (!reliable_f16 && ty == tcx.types.f16) || (!reliable_f128 && ty == tcx.types.f128) {
-                return true;
-            }
+            sig.inputs_and_output().skip_binder().iter().any(unreliable)
+        };
+        if needs_inline {
+            return true;
         }
     }
 
@@ -115,10 +115,10 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     // Don't do any inference if codegen optimizations are disabled and also MIR inlining is not
     // enabled. This ensures that we do inference even if someone only passes -Zinline-mir,
     // which is less confusing than having to also enable -Copt-level=1.
-    let inliner_will_run =
-        pm::should_run_pass(&inline::Inline, &pm::PassCtx::for_body(tcx, def_id.to_def_id()))
-            || inline::ForceInline::should_run_pass_for_callee(tcx, def_id.to_def_id());
-    if matches!(tcx.sess.opts.optimize, OptLevel::No) && !inliner_will_run {
+    if matches!(tcx.sess.opts.optimize, OptLevel::No)
+        && !pm::should_run_pass(&inline::Inline, &pm::PassCtx::for_body(tcx, def_id.to_def_id()))
+        && !inline::ForceInline::should_run_pass_for_callee(tcx, def_id.to_def_id())
+    {
         return false;
     }
 
@@ -133,25 +133,173 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     };
 
     let mir = tcx.optimized_mir(def_id);
-    let mut checker =
-        CostChecker { tcx, callee_body: mir, calls: 0, statements: 0, landing_pads: 0, resumes: 0 };
-    checker.visit_body(mir);
+    // Keep the double budget for closures. Applying the leaf check or a
+    // lower threshold here previously grew some binaries by 1-4%.
+    let limit = if is_closure { 2 * threshold } else { threshold };
+    // Charge the mandatory terminator of every block up front so a long
+    // straight-line prefix can exhaust the budget before its first call.
+    let mut statements = mir.basic_blocks.len();
+    if statements > limit {
+        return false;
+    }
+    let allowed_calls = usize::from(
+        mir.basic_blocks.len() == 3 && matches!(tcx.sess.opts.optimize, OptLevel::Aggressive),
+    );
+    let mut checker = CostChecker { tcx, callee_body: mir, calls: 0, landing_pads: 0, resumes: 0 };
 
-    // We used to inline all closures, which caused some CGUs to be unreasonably large. By excluding
-    // overly large closures from inlining we shrink a lot of binaries and also save compile times
-    // by having more similar CGU sizes.
-    if is_closure {
-        // 200 (2x the default threshold) empirically gave the best tradeoff at the time of writing.
-        // Using the leaf check below and/or a lower threshold like 100 instead of 200 resulted in
-        // 1-4% larger binary sizes, while only further improving compile times of one benchmark. So
-        // maybe we can find a better heuristic in the future?
-        return checker.statements <= 2 * threshold;
+    for data in mir.basic_blocks.iter() {
+        for statement in &data.statements {
+            match statement.kind {
+                StatementKind::StorageAlloc(_)
+                | StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop => continue,
+                _ => statements += 1,
+            }
+            if statements > limit {
+                return false;
+            }
+        }
+
+        // Closures only use the statement budget. Do not query types or
+        // intrinsic attributes to classify their drop and call terminators.
+        if !is_closure {
+            checker.check_terminator(&data.terminator);
+            if checker.calls > allowed_calls || checker.resumes != 0 || checker.landing_pads != 0 {
+                return false;
+            }
+        }
     }
 
-    checker.calls == 0
-        && checker.resumes == 0
-        && checker.landing_pads == 0
-        && checker.statements <= threshold
+    is_closure || checker.calls == 0 || (statements == 5 && guarded_cast_limit(tcx, mir).is_some())
+}
+
+// Only expose a three-block checked unsigned conversion. The sole call must be
+// the diverging panic on the failing edge. This does not elide the assertion.
+pub(super) fn guarded_cast_limit<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<u128> {
+    if body.arg_count != 1 || body.basic_blocks.len() != 3 {
+        return None;
+    }
+    let arg = body.args_iter().next()?;
+    let ty::Uint(src) = body.local_decls[arg].ty.kind() else { return None };
+    let ty::Uint(dst) = body.return_ty().kind() else { return None };
+    let pointer_bits = tcx.data_layout.pointer_size().bits();
+    let dst_bits = dst.bit_width().unwrap_or(pointer_bits);
+    if src.bit_width().unwrap_or(pointer_bits) <= dst_bits {
+        return None;
+    }
+    let entry = &body[START_BLOCK];
+    let (discr, targets) = entry.terminator.kind.as_switch()?;
+    let (0, failure, success) = targets.as_static_if()? else { return None };
+    let (test, Rvalue::BinaryOp(op, operands)) = last_assignment(entry)? else {
+        return None;
+    };
+    let (input, bound) = match op {
+        BinOp::Le | BinOp::Lt => (&operands.0, &operands.1),
+        BinOp::Ge | BinOp::Gt => (&operands.1, &operands.0),
+        _ => return None,
+    };
+    if discr.place()? != *test || input.place()?.as_local()? != arg {
+        return None;
+    }
+    let mut limit = unsigned_bits(bound)?;
+    if matches!(op, BinOp::Lt | BinOp::Gt) {
+        limit = limit.checked_sub(1)?;
+    }
+    if limit != u128::MAX >> (128 - dst_bits) {
+        return None;
+    }
+    let ok = &body[success];
+    let (dest, Rvalue::Cast(CastKind::IntToInt, value, _)) = last_assignment(ok)? else {
+        return None;
+    };
+    if dest.as_local()? != RETURN_PLACE
+        || value.place()?.as_local()? != arg
+        || !matches!(ok.terminator.kind, TerminatorKind::Return)
+    {
+        return None;
+    }
+    let TerminatorKind::Call { func, target: None, .. } = &body[failure].terminator.kind else {
+        return None;
+    };
+    if !tcx.is_lang_item(func.const_fn_def()?.0, LangItem::Panic) {
+        return None;
+    }
+    Some(limit)
+}
+
+fn unsigned_bits(operand: &Operand<'_>) -> Option<u128> {
+    let c = operand.constant()?.const_;
+    if !matches!(c.ty().kind(), ty::Uint(_)) {
+        return None;
+    }
+    let n = c.try_to_scalar_int()?;
+    Some(n.to_bits(n.size()))
+}
+
+fn last_assignment<'a, 'tcx>(
+    block: &'a BasicBlockData<'tcx>,
+) -> Option<&'a (Place<'tcx>, Rvalue<'tcx>)> {
+    for stmt in block.statements.iter().rev() {
+        match stmt.kind {
+            StatementKind::StorageDead(_) | StatementKind::Nop => continue,
+            _ => return stmt.kind.as_assign(),
+        }
+    }
+    None
+}
+
+// A cheap profitability test only. Keep the original MIR, including the
+// panic path, for subsequent optimizations to prove or disprove independently.
+pub(super) fn bounded_argument<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    block: BasicBlock,
+    arg: &Operand<'tcx>,
+    limit: u128,
+) -> bool {
+    if let Some(value) = unsigned_bits(arg) {
+        return value <= limit;
+    }
+    let Some((place, rhs)) = last_assignment(&body[block]) else {
+        return false;
+    };
+    let Some(dest) = place.as_local() else { return false };
+    if arg.place() != Some(*place) {
+        return false;
+    }
+    let upper = match rhs {
+        Rvalue::BinaryOp(BinOp::BitAnd, operands) => {
+            unsigned_bits(&operands.1).or_else(|| unsigned_bits(&operands.0))
+        }
+        Rvalue::BinaryOp(BinOp::Rem, operands) => {
+            unsigned_bits(&operands.1).and_then(|n| n.checked_sub(1))
+        }
+        Rvalue::BinaryOp(op @ (BinOp::Div | BinOp::Shr), operands) => {
+            let ty::Uint(src) = body.local_decls[dest].ty.kind() else { return false };
+            let width = src.bit_width().unwrap_or_else(|| tcx.data_layout.pointer_size().bits());
+            let max = u128::MAX >> (128 - width);
+            if matches!(op, BinOp::Div) {
+                unsigned_bits(&operands.1).and_then(|d| max.checked_div(d))
+            } else {
+                // The shift count can have a different type. Negative counts
+                // read as raw bits are at least 128 and fail the width check.
+                operands.1.constant().and_then(|c| {
+                    let n = c.const_.try_to_scalar_int()?;
+                    let shift = n.to_bits(n.size());
+                    (shift < u128::from(width)).then(|| max >> shift)
+                })
+            }
+        }
+        Rvalue::Cast(CastKind::IntToInt, value, _) => {
+            let Some(local) = value.place().and_then(|p| p.as_local()) else { return false };
+            let ty::Uint(src) = body.local_decls[local].ty.kind() else { return false };
+            let width = src.bit_width().unwrap_or_else(|| tcx.data_layout.pointer_size().bits());
+            Some(u128::MAX >> (128 - width))
+        }
+        _ => None,
+    };
+    upper.is_some_and(|n| n <= limit)
 }
 
 // The threshold that CostChecker computes is balancing the desire to make more things
@@ -167,25 +315,12 @@ struct CostChecker<'b, 'tcx> {
     tcx: TyCtxt<'tcx>,
     callee_body: &'b Body<'tcx>,
     calls: usize,
-    statements: usize,
     landing_pads: usize,
     resumes: usize,
 }
 
-impl<'tcx> Visitor<'tcx> for CostChecker<'_, 'tcx> {
-    fn visit_statement(&mut self, statement: &Statement<'tcx>, _: Location) {
-        // Don't count storage statements in the inlining cost.
-        match statement.kind {
-            StatementKind::StorageAlloc(_)
-            | StatementKind::StorageLive(_)
-            | StatementKind::StorageDead(_)
-            | StatementKind::Nop => {}
-            _ => self.statements += 1,
-        }
-    }
-
-    fn visit_terminator(&mut self, terminator: &Terminator<'tcx>, _: Location) {
-        self.statements += 1;
+impl<'tcx> CostChecker<'_, 'tcx> {
+    fn check_terminator(&mut self, terminator: &Terminator<'tcx>) {
         let tcx = self.tcx;
         match &terminator.kind {
             TerminatorKind::Drop { place, unwind, .. } => {

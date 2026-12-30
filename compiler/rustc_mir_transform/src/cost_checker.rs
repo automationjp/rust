@@ -17,6 +17,7 @@ pub(super) struct CostChecker<'b, 'tcx> {
     typing_env: ty::TypingEnv<'tcx>,
     penalty: usize,
     bonus: usize,
+    drop_cleanup: Option<BasicBlock>,
     callee_body: &'b Body<'tcx>,
     instance: Option<ty::Instance<'tcx>>,
 }
@@ -28,7 +29,15 @@ impl<'b, 'tcx> CostChecker<'b, 'tcx> {
         instance: Option<ty::Instance<'tcx>>,
         callee_body: &'b Body<'tcx>,
     ) -> CostChecker<'b, 'tcx> {
-        CostChecker { tcx, typing_env, callee_body, instance, penalty: 0, bonus: 0 }
+        CostChecker {
+            tcx,
+            typing_env,
+            callee_body,
+            instance,
+            penalty: 0,
+            bonus: 0,
+            drop_cleanup: None,
+        }
     }
 
     /// Add function-level costs not well-represented by the block-level costs.
@@ -37,13 +46,25 @@ impl<'b, 'tcx> CostChecker<'b, 'tcx> {
     /// and even the full `Inline` doesn't call `visit_body`, so there's nowhere
     /// to put this logic in the visitor.
     pub(super) fn add_function_level_costs(&mut self) {
-        // If the only has one Call (or similar), inlining isn't increasing the total
-        // number of calls, so give extra encouragement to inlining that.
-        if self.callee_body.basic_blocks.iter().filter(|bbd| is_call_like(&bbd.terminator)).count()
-            == 1
-        {
+        // The second call rules out the single-call bonus, regardless of the
+        // remaining blocks.
+        let mut calls =
+            self.callee_body.basic_blocks.iter().filter(|bbd| is_call_like(&bbd.terminator));
+        if calls.next().is_some() && calls.next().is_none() {
             self.bonus += CALL_PENALTY;
         }
+    }
+
+    // Reuse the instantiated drop decision for CFG traversal. A cleanup
+    // edge on a drop that simplifies to a goto must not contribute any cost.
+    pub(super) fn visit_inline_block(
+        &mut self,
+        bb: BasicBlock,
+        data: &BasicBlockData<'tcx>,
+    ) -> Option<BasicBlock> {
+        self.drop_cleanup = None;
+        self.visit_basic_block_data(bb, data);
+        self.drop_cleanup
     }
 
     pub(super) fn cost(&self) -> usize {
@@ -107,7 +128,8 @@ impl<'tcx> Visitor<'tcx> for CostChecker<'_, 'tcx> {
                 let ty = self.instantiate_ty(place.ty(self.callee_body, self.tcx).ty);
                 if ty.needs_drop(self.tcx, self.typing_env) {
                     self.penalty += CALL_PENALTY;
-                    if let UnwindAction::Cleanup(_) = unwind {
+                    if let UnwindAction::Cleanup(target) = unwind {
+                        self.drop_cleanup = Some(*target);
                         self.penalty += LANDINGPAD_PENALTY;
                     }
                 }
