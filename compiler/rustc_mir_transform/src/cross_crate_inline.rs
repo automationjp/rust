@@ -256,7 +256,8 @@ pub(super) fn bounded_argument<'tcx>(
     let Some((place, rhs)) = last_assignment(&body[block]) else {
         return false;
     };
-    if place.as_local().is_none() || arg.place() != Some(*place) {
+    let Some(dest) = place.as_local() else { return false };
+    if arg.place() != Some(*place) {
         return false;
     }
     let upper = match rhs {
@@ -265,6 +266,22 @@ pub(super) fn bounded_argument<'tcx>(
         }
         Rvalue::BinaryOp(BinOp::Rem, operands) => {
             unsigned_bits(&operands.1).and_then(|n| n.checked_sub(1))
+        }
+        Rvalue::BinaryOp(op @ (BinOp::Div | BinOp::Shr), operands) => {
+            let ty::Uint(src) = body.local_decls[dest].ty.kind() else { return false };
+            let width = src.bit_width().unwrap_or_else(|| tcx.data_layout.pointer_size().bits());
+            let max = u128::MAX >> (128 - width);
+            if matches!(op, BinOp::Div) {
+                unsigned_bits(&operands.1).and_then(|d| max.checked_div(d))
+            } else {
+                // The shift count can have a different type. Negative counts
+                // read as raw bits are at least 128 and fail the width check.
+                operands.1.constant().and_then(|c| {
+                    let n = c.const_.try_to_scalar_int()?;
+                    let shift = n.to_bits(n.size());
+                    (shift < u128::from(width)).then(|| max >> shift)
+                })
+            }
         }
         Rvalue::Cast(CastKind::IntToInt, value, _) => {
             let Some(local) = value.place().and_then(|p| p.as_local()) else { return false };

@@ -18,7 +18,10 @@ fn main() {
         .opt()
         .run();
     run("runtime");
-    for case in ["unbounded", "mask", "remainder", "or", "word", "signed"] {
+    run_fail_with_args("runtime", &["zero"]).assert_stderr_contains("divide by zero");
+    for case in [
+        "unbounded", "mask", "remainder", "or", "word", "signed", "divide", "shift", "signed_shift",
+    ] {
         run_fail_with_args("runtime", &[case]).assert_stderr_contains("assertion failed: x <= 255");
     }
     run_fail_with_args("runtime", &["lower"]).assert_stderr_contains("assertion failed: x >= 255");
@@ -27,6 +30,9 @@ fn main() {
         mir.split_once(&format!("fn {name}(")).unwrap().1.split_once("\n}").unwrap().0
     };
     for name in [
+        "divide",
+        "shift",
+        "shift_byte",
         "strict_mask",
         "reverse_mask",
         "reverse_remainder",
@@ -36,7 +42,22 @@ fn main() {
     ] {
         assert!(body(name).contains("as u8 (IntToInt)"), "{name}\n{mir}");
     }
-    for name in ["unknown", "wider", "wider_remainder", "or_mask", "from_word", "from_signed"] {
+    assert!(body("zero_divisor").contains("assert(!const true,"), "{mir}");
+    for name in [
+        "unknown",
+        "wider",
+        "wider_remainder",
+        "or_mask",
+        "from_word",
+        "from_signed",
+        "divided_wide",
+        "shift_wide",
+        "dynamic",
+        "variable_shift",
+        "signed_shift",
+        "overshift",
+        "negative_shift",
+    ] {
         assert!(body(name).contains("narrow("), "{name}\n{mir}");
     }
     assert!(!body("from_byte").contains("narrow("), "{mir}");

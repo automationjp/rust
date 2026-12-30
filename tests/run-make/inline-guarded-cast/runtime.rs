@@ -12,6 +12,10 @@ fn main() {
             "or" => caller::or_mask(x),
             "word" => caller::from_word(x as u16),
             "signed" => caller::from_signed(black_box(-1)),
+            "divide" => caller::divided_wide(black_box(u32::MAX)),
+            "shift" => caller::shift_wide(black_box(u32::MAX)),
+            "signed_shift" => caller::signed_shift(black_box(-1)),
+            "zero" => caller::zero_divisor(x),
             "lower" => caller::wrong_direction(x),
             _ => unreachable!(),
         };
@@ -22,6 +26,10 @@ fn main() {
     for x in (0..=65535_u32).chain([u32::MAX - 1, u32::MAX]) {
         let input = black_box(x);
         let expected = x.to_le_bytes()[0];
+        let high = black_box(input.rotate_left(24));
+        assert_eq!(caller::divide(high), expected);
+        assert_eq!(caller::shift(high), expected);
+        assert_eq!(caller::shift_byte(high), expected);
         assert_eq!(caller::masked(input), expected);
         assert_eq!(caller::swapped(input), expected);
         assert_eq!(caller::remainder(input), expected);

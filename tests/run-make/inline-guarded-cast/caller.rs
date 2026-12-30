@@ -67,3 +67,50 @@ pub fn from_word(x: u16) -> u8 {
 pub fn from_signed(x: i8) -> u8 {
     guard::narrow(x as u32)
 }
+
+pub fn divide(x: u32) -> u8 {
+    guard::narrow(x / 16_777_216)
+}
+
+pub fn divided_wide(x: u32) -> u8 {
+    guard::narrow(x / 16_777_215)
+}
+
+pub fn shift(x: u32) -> u8 {
+    guard::narrow(x >> 24)
+}
+
+pub fn shift_byte(x: u32) -> u8 {
+    guard::narrow(x >> 24_u8)
+}
+
+pub fn shift_wide(x: u32) -> u8 {
+    guard::narrow(x >> 23)
+}
+
+pub fn dynamic(x: u32, d: u32) -> u8 {
+    guard::narrow(x / d)
+}
+
+pub fn variable_shift(x: u32, d: i8) -> u8 {
+    guard::narrow(x >> d)
+}
+
+pub fn signed_shift(x: i32) -> u8 {
+    guard::narrow((x >> 24) as u32)
+}
+
+#[allow(unconditional_panic)]
+pub fn zero_divisor(x: u32) -> u8 {
+    guard::narrow(x / 0)
+}
+
+#[allow(arithmetic_overflow)]
+pub fn overshift(x: u32) -> u8 {
+    guard::narrow(x >> 32_u128)
+}
+
+#[allow(arithmetic_overflow)]
+pub fn negative_shift(x: u32) -> u8 {
+    guard::narrow(x >> -8_i8)
+}
