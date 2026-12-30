@@ -399,22 +399,12 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
             }
 
             let blk = &callee_body.basic_blocks[bb];
-            checker.visit_basic_block_data(bb, blk);
+            let drop_cleanup = checker.visit_inline_block(bb, blk);
 
             let term = &blk.terminator;
-            if let TerminatorKind::Drop { ref place, target, unwind, replace: _, drop: _ } =
-                term.kind
-            {
+            if let TerminatorKind::Drop { target, .. } = term.kind {
                 work_list.push(target);
-
-                // If the place doesn't actually need dropping, treat it like a regular goto.
-                let ty = callsite.callee.instantiate_mir(
-                    tcx,
-                    ty::EarlyBinder::bind(tcx, place.ty(callee_body, tcx).ty),
-                );
-                if ty.needs_drop(tcx, self.typing_env())
-                    && let UnwindAction::Cleanup(unwind) = unwind
-                {
+                if let Some(unwind) = drop_cleanup {
                     work_list.push(unwind);
                 }
             } else if matches!(term.kind, TerminatorKind::InlineAsm { .. })
