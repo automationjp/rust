@@ -135,16 +135,14 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     let mir = tcx.optimized_mir(def_id);
     // Keep the double budget for closures. Applying the leaf check or a
     // lower threshold here previously grew some binaries by 1-4%.
-    let limit = if is_closure { 2 * threshold } else { threshold };
+    let mut limit = if is_closure { 2 * threshold } else { threshold };
     // Charge the mandatory terminator of every block up front so a long
     // straight-line prefix can exhaust the budget before its first call.
     let mut statements = mir.basic_blocks.len();
     if statements > limit {
         return false;
     }
-    let allowed_calls = usize::from(
-        mir.basic_blocks.len() == 3 && matches!(tcx.sess.opts.optimize, OptLevel::Aggressive),
-    );
+    const GUARDED_CAST_COST: usize = 5;
     let mut checker = CostChecker { tcx, callee_body: mir, calls: 0, landing_pads: 0, resumes: 0 };
 
     for data in mir.basic_blocks.iter() {
@@ -165,13 +163,28 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
         // intrinsic attributes to classify their drop and call terminators.
         if !is_closure {
             checker.check_terminator(&data.terminator);
-            if checker.calls > allowed_calls || checker.resumes != 0 || checker.landing_pads != 0 {
+            if checker.resumes != 0 || checker.landing_pads != 0 {
                 return false;
+            }
+            // Once a call rules out a leaf, only a guarded cast can qualify.
+            // Stop as soon as its exact cost becomes unreachable.
+            if checker.calls != 0 {
+                if checker.calls > 1
+                    || mir.basic_blocks.len() != 3
+                    || !matches!(tcx.sess.opts.optimize, OptLevel::Aggressive)
+                    || limit < GUARDED_CAST_COST
+                    || statements > GUARDED_CAST_COST
+                {
+                    return false;
+                }
+                limit = GUARDED_CAST_COST;
             }
         }
     }
 
-    is_closure || checker.calls == 0 || (statements == 5 && guarded_cast_limit(tcx, mir).is_some())
+    is_closure
+        || checker.calls == 0
+        || (statements == GUARDED_CAST_COST && guarded_cast_limit(tcx, mir).is_some())
 }
 
 // Only expose a three-block checked unsigned conversion. The sole call must be

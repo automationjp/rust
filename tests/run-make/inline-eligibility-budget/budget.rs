@@ -27,3 +27,13 @@ pub fn non_leaf(x: u32) -> u32 {
 pub fn straight(x: u32) -> u32 {
     ((((((x ^ 1) & 7) | 8) ^ 3) & 15) ^ 2) | 16
 }
+
+pub fn checked(x: u32) -> u8 {
+    assert!(x <= 255);
+    x as u8
+}
+
+pub fn extra_step(x: u32) -> u8 {
+    assert!(x <= 255);
+    (x as u8) ^ 1
+}
