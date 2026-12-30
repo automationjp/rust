@@ -24,12 +24,30 @@ use crate::ssa::SsaLocals;
 
 pub(super) struct SsaRangePropagation;
 
+// Check terminators first so that bodies with branches need no statement scan.
+// An Assume can introduce a fact even in a single straight-line block.
+fn has_range_source(body: &Body<'_>) -> bool {
+    body.basic_blocks.iter().any(|bb| {
+        matches!(
+            bb.terminator.kind,
+            TerminatorKind::SwitchInt { .. } | TerminatorKind::Assert { .. }
+        )
+    }) || body.basic_blocks.iter().any(|bb| {
+        bb.statements.iter().any(|stmt| {
+            matches!(&stmt.kind, StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(_)))
+        })
+    })
+}
+
 impl<'tcx> crate::MirPass<'tcx> for SsaRangePropagation {
     fn policy(&self, ctx: &crate::PassCtx<'_>) -> PassPolicy {
         PassPolicy::optional(ctx.mir_opt_level() >= 2)
     }
 
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
+        if !has_range_source(body) {
+            return;
+        }
         let typing_env = body.typing_env(tcx);
         let ssa = SsaLocals::new(tcx, body, typing_env);
         let cfg_cache = body.basic_blocks.cfg_cache();
@@ -265,20 +283,21 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
     }
 
     fn visit_statement(&mut self, statement: &mut Statement<'tcx>, location: Location) {
-        // Check the relation before operand rewriting loses the SSA local.
-        if !self.ranges.is_empty()
-            && let Some((_, rhs)) = statement.kind.as_assign_mut()
-            && let Some(result) = self.simplify_comparison(rhs, location)
-        {
-            let constant = ConstOperand {
-                span: DUMMY_SP,
-                user_ty: None,
-                const_: Const::from_bool(self.tcx, result),
-            };
-            *rhs = Rvalue::Use(Operand::Constant(Box::new(constant)), WithRetag::Yes);
-            return;
+        if !self.ranges.is_empty() {
+            // Check the relation before operand rewriting loses the SSA local.
+            if let Some((_, rhs)) = statement.kind.as_assign_mut()
+                && let Some(result) = self.simplify_comparison(rhs, location)
+            {
+                let constant = ConstOperand {
+                    span: DUMMY_SP,
+                    user_ty: None,
+                    const_: Const::from_bool(self.tcx, result),
+                };
+                *rhs = Rvalue::Use(Operand::Constant(Box::new(constant)), WithRetag::Yes);
+                return;
+            }
+            self.super_statement(statement, location);
         }
-        self.super_statement(statement, location);
         match &statement.kind {
             StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(operand))
                 if let Some(place) = operand.place()
@@ -293,7 +312,9 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
     }
 
     fn visit_terminator(&mut self, terminator: &mut Terminator<'tcx>, location: Location) {
-        self.super_terminator(terminator, location);
+        if !self.ranges.is_empty() {
+            self.super_terminator(terminator, location);
+        }
         match &terminator.kind {
             TerminatorKind::Assert { cond, expected, target, msg, .. }
                 if let Some(place) = cond.place()
