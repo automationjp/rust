@@ -141,12 +141,24 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
     }
 
     fn record_comparison(&mut self, bb: BasicBlock, data: &BasicBlockData<'tcx>) {
-        let Some((discr, targets)) = data.terminator.kind.as_switch() else { return };
-        let Some((case, hit, miss)) = targets.as_static_if() else { return };
-        // A case outside the boolean domain sends both outcomes to the fallback.
-        if case > 1 {
-            return;
-        }
+        let (discr, expected, hit, miss) = match &data.terminator.kind {
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let Some((case, hit, miss)) = targets.as_static_if() else { return };
+                // A case outside the boolean domain sends both outcomes to the fallback.
+                if case > 1 {
+                    return;
+                }
+                (discr, case != 0, hit, Some(miss))
+            }
+            // An index check establishes a lower bound on the slice length
+            // on success. Never propagate that bound into the unwind path.
+            TerminatorKind::Assert { cond, expected, target, msg, .. }
+                if !msg.is_optional_overflow_check() =>
+            {
+                (cond, *expected, *target, None)
+            }
+            _ => return,
+        };
         let Some((test, rhs)) = data.statements.last().and_then(|stmt| stmt.kind.as_assign()) else {
             return;
         };
@@ -160,7 +172,9 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         let prior = self.get_range(&input, source);
         // Only record facts for an edge that is the sole entry to its target.
         let mut record = |outcome: bool, start, end| {
-            let target = if case == u128::from(outcome) { hit } else { miss };
+            let Some(target) = (if outcome == expected { Some(hit) } else { miss }) else {
+                return;
+            };
             if target != bb
                 && target != START_BLOCK
                 && self.has_unique_predecessor(target)
