@@ -11,6 +11,12 @@ fn main() {
         "widened_edge",
         "signed_input",
         "truncated",
+        "plus_edge",
+        "underflow",
+        "reverse_underflow",
+        "byte_wrap",
+        "signed_offset",
+        "variable_offset",
     ];
     for case in checked.iter().copied().chain(["dynamic"]) {
         run_fail_with_args("indices", &[case]).assert_stderr_contains("index out of bounds");
@@ -29,6 +35,9 @@ fn main() {
         "shifted",
         "widened",
         "widened_guard",
+        "plus",
+        "minus",
+        "complement",
     ] {
         assert!(!body(name).contains("index out of bounds"), "{name}\n{mir}");
     }

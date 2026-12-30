@@ -235,6 +235,29 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             return (range.start <= range.end).then_some((*input, range, false));
         }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };
+        if matches!(op, BinOp::Add | BinOp::Sub) {
+            if self.ranges.is_empty() {
+                return None;
+            }
+            let (operand, constant, constant_left) = match args.as_ref() {
+                (x, Operand::Constant(c)) => (x, c.const_, false),
+                (Operand::Constant(c), x) => (x, c.const_, true),
+                _ => return None,
+            };
+            // Only SSA places are in the range map. A temporary such as
+            // `sum % 11` may be moved into `11 - tmp`; keep that move intact.
+            let input = operand.place()?;
+            let prior = self.get_range(&input, location)?;
+            let ty = self.local_decls[input.as_local()?].ty;
+            if !matches!(ty.kind(), ty::Uint(_)) || constant.ty() != ty {
+                return None;
+            }
+            let n = constant.try_to_scalar_int()?;
+            let size = n.size();
+            let range =
+                offset_range(*op, prior, n.to_bits(size), constant_left, size.unsigned_int_max())?;
+            return Some((input, range, false));
+        }
         if !matches!(op, BinOp::Rem | BinOp::Div | BinOp::BitAnd | BinOp::Shr) {
             return None;
         }
@@ -318,6 +341,33 @@ fn narrow_range(prior: Option<WrappingRange>, next: WrappingRange) -> Option<Wra
     let start = old.start.max(next.start);
     let end = old.end.min(next.end);
     (start <= end).then_some(WrappingRange { start, end })
+}
+
+// Reject the entire interval if any result would wrap at the target width.
+// Subtracting from a constant reverses the order of the endpoints.
+fn offset_range(
+    op: BinOp,
+    input: WrappingRange,
+    n: u128,
+    constant_left: bool,
+    max: u128,
+) -> Option<WrappingRange> {
+    let WrappingRange { start, end } = input;
+    if start > end || end > max || n > max {
+        return None;
+    }
+    match op {
+        BinOp::Add if end <= max - n => {
+            Some(WrappingRange { start: start + n, end: end + n })
+        }
+        BinOp::Sub if constant_left && end <= n => {
+            Some(WrappingRange { start: n - end, end: n - start })
+        }
+        BinOp::Sub if !constant_left && start >= n => {
+            Some(WrappingRange { start: start - n, end: end - n })
+        }
+        _ => None,
+    }
 }
 
 fn index_range(

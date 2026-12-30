@@ -44,6 +44,42 @@ pub fn truncated(xs: &[u8], i: u128) -> u8 {
     if i >= (1u128 << 96) && xs.len() >= 10 { xs[i as usize] } else { 0 }
 }
 
+pub fn plus(xs: &[u8], i: usize) -> u8 {
+    if i < 10 && xs.len() >= 12 { xs[i + 2] } else { 0 }
+}
+
+pub fn minus(xs: &[u8], i: usize) -> u8 {
+    if i >= 2 && i < 12 && xs.len() >= 10 { xs[i - 2] } else { 0 }
+}
+
+pub fn complement(xs: &[u8], sum: usize) -> u8 {
+    if xs.len() >= 12 { xs[11 - sum % 11] } else { 0 }
+}
+
+pub fn plus_edge(xs: &[u8], i: usize) -> u8 {
+    if i <= 10 && xs.len() >= 12 { xs[2 + i] } else { 0 }
+}
+
+pub fn underflow(xs: &[u8], i: usize) -> u8 {
+    if i < 12 && xs.len() >= 10 { xs[i.wrapping_sub(2)] } else { 0 }
+}
+
+pub fn reverse_underflow(xs: &[u8], i: usize) -> u8 {
+    if xs.len() >= 11 { xs[10usize.wrapping_sub(i % 12)] } else { 0 }
+}
+
+pub fn byte_wrap(xs: &[u8], i: u8) -> u8 {
+    if i >= 240 && xs.len() == 16 { xs[i.wrapping_add(10) as usize] } else { 0 }
+}
+
+pub fn signed_offset(xs: &[u8], i: i8) -> u8 {
+    if i < 10 && xs.len() >= 12 { xs[(i + 2) as usize] } else { 0 }
+}
+
+pub fn variable_offset(xs: &[u8], i: usize, n: usize) -> u8 {
+    if i < 10 && xs.len() >= 12 { xs[i + n] } else { 0 }
+}
+
 pub fn before_guard(xs: &[u8], i: usize) -> u8 {
     let index = i % 10;
     if xs.len() >= 10 { xs[index] } else { 0 }
@@ -86,6 +122,24 @@ fn main() {
         Some("truncated") => {
             black_box(truncated(black_box(&data[..10]), (1u128 << 96) + 10));
         }
+        Some("plus_edge") => {
+            black_box(plus_edge(black_box(&data[..12]), 10));
+        }
+        Some("underflow") => {
+            black_box(underflow(black_box(&data[..10]), 1));
+        }
+        Some("reverse_underflow") => {
+            black_box(reverse_underflow(black_box(&data[..11]), 11));
+        }
+        Some("byte_wrap") => {
+            black_box(byte_wrap(black_box(&data), 240));
+        }
+        Some("signed_offset") => {
+            black_box(signed_offset(black_box(&data[..12]), -3));
+        }
+        Some("variable_offset") => {
+            black_box(variable_offset(black_box(&data[..12]), 9, 3));
+        }
         Some("zero") => {
             black_box(divisor(black_box(&data), 1, black_box(0)));
         }
@@ -93,6 +147,9 @@ fn main() {
             black_box(divisor(black_box(&data), 16, black_box(17)));
         }
         None => {
+            for i in 246..=u8::MAX {
+                assert_eq!(byte_wrap(&data, i), i - 245);
+            }
             for i in 0..=u8::MAX {
                 assert_eq!(widened(&bytes, i), i);
                 assert_eq!(widened(&bytes[..255], i), 0);
@@ -115,6 +172,12 @@ fn main() {
                     let expected = if i < 40 && len >= 10 { 1 + (i / 4) as u8 } else { 0 };
                     assert_eq!(shifted(slice, i), expected);
                     assert_eq!(variable_shift(slice, i, 2), expected);
+                    let expected = if len >= 12 && i < 10 { i as u8 + 3 } else { 0 };
+                    assert_eq!(plus(slice, i), expected);
+                    let expected = if len >= 10 && (2..12).contains(&i) { i as u8 - 1 } else { 0 };
+                    assert_eq!(minus(slice, i), expected);
+                    let expected = if len >= 12 { 12 - (i % 11) as u8 } else { 0 };
+                    assert_eq!(complement(slice, i), expected);
                 }
             }
         }
