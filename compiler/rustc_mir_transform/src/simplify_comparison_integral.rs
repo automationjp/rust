@@ -4,7 +4,7 @@ use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::{
     BasicBlock, BinOp, Body, Operand, Place, Rvalue, StatementKind, SwitchTargets, TerminatorKind,
 };
-use rustc_middle::ty::{Ty, TyCtxt};
+use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::bug;
 use tracing::trace;
 
@@ -132,9 +132,13 @@ impl<'tcx> OptimizationFinder<'_, 'tcx> {
                             if *lhs == place_switched_on =>
                         {
                             match rhs {
-                                Rvalue::BinaryOp(op @ (BinOp::Eq | BinOp::Ne), (left, right)) => {
-                                    let (branch_value_scalar, branch_value_ty, to_switch_on) =
-                                        find_branch_value_info(left, right, ssa)?;
+                                Rvalue::BinaryOp(
+                                    op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le
+                                    | BinOp::Gt | BinOp::Ge),
+                                    (left, right),
+                                ) => {
+                                    let (op, branch_value_scalar, branch_value_ty, to_switch_on) =
+                                        find_branch_value_info(*op, left, right, ssa)?;
 
                                     // The transformation adds a use of `to_switch_on` at the
                                     // terminator. Both storage markers make the local uninitialized,
@@ -156,7 +160,7 @@ impl<'tcx> OptimizationFinder<'_, 'tcx> {
                                         to_switch_on,
                                         branch_value_scalar,
                                         branch_value_ty,
-                                        op: *op,
+                                        op,
                                         targets: targets.clone(),
                                     })
                                 }
@@ -171,11 +175,34 @@ impl<'tcx> OptimizationFinder<'_, 'tcx> {
     }
 }
 
+// Only a singleton (or its complement) can use a switch with a single explicit
+// target. Normalize the comparison so the constant is on the right.
+fn unsigned_endpoint(op: BinOp, constant_left: bool, n: u128, max: u128) -> Option<(BinOp, u128)> {
+    use BinOp::*;
+    let op = match (op, constant_left) {
+        (Lt, true) => Gt,
+        (Le, true) => Ge,
+        (Gt, true) => Lt,
+        (Ge, true) => Le,
+        _ => op,
+    };
+    match (op, n) {
+        (Lt, 1) | (Le, 0) => Some((Eq, 0)),
+        (Ge, 1) | (Gt, 0) => Some((Ne, 0)),
+        (Ge, n) if n == max => Some((Eq, max)),
+        (Gt, n) if n == max - 1 => Some((Eq, max)),
+        (Lt, n) if n == max => Some((Ne, max)),
+        (Le, n) if n == max - 1 => Some((Ne, max)),
+        _ => None,
+    }
+}
+
 fn find_branch_value_info<'tcx>(
+    op: BinOp,
     left: &Operand<'tcx>,
     right: &Operand<'tcx>,
     ssa: &SsaLocals,
-) -> Option<(Scalar, Ty<'tcx>, Place<'tcx>)> {
+) -> Option<(BinOp, Scalar, Ty<'tcx>, Place<'tcx>)> {
     // check that either left or right is a constant.
     // if any are, we can use the other to switch on, and the constant as a value in a switch
     use Operand::*;
@@ -193,7 +220,21 @@ fn find_branch_value_info<'tcx>(
                 return None;
             };
             let branch_value_scalar = branch_value.const_.try_to_scalar()?;
-            Some((branch_value_scalar, branch_value_ty, *to_switch_on))
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                return Some((op, branch_value_scalar, branch_value_ty, *to_switch_on));
+            }
+            if !matches!(branch_value_ty.kind(), ty::Uint(_)) {
+                return None;
+            }
+            let Scalar::Int(value) = branch_value_scalar else { return None };
+            let size = value.size();
+            let (op, bits) = unsigned_endpoint(
+                op,
+                matches!(left, Constant(_)),
+                value.to_bits(size),
+                size.unsigned_int_max(),
+            )?;
+            Some((op, Scalar::from_uint(bits, size), branch_value_ty, *to_switch_on))
         }
         _ => None,
     }
@@ -203,7 +244,7 @@ fn find_branch_value_info<'tcx>(
 struct OptimizationInfo<'tcx> {
     /// Basic block to apply the optimization
     bb_idx: BasicBlock,
-    /// Statement index of Eq/Ne assignment
+    /// Statement index of the original comparison
     bin_op_stmt_idx: usize,
     /// Place that needs to be switched on. This place is of type integral
     to_switch_on: Place<'tcx>,
