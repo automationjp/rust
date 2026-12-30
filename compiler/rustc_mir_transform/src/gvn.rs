@@ -154,6 +154,13 @@ impl<'tcx> crate::MirPass<'tcx> for GVN {
             state.visit_basic_block_data(bb, data);
         }
 
+        // Both storage removal and Move-to-Copy rewriting are restricted to
+        // reused locals. Avoid the dataflow fixpoint and the final traversal
+        // if value numbering did not reuse any.
+        if state.reused_locals.is_empty() {
+            return;
+        }
+
         // When emitting storage statements, we want to retain the reused locals' storage statements,
         // as this enables better optimizations. For each local use location, we mark it for storage removal
         // only if it might be uninitialized at that point.
