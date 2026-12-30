@@ -635,6 +635,27 @@ fn try_inlining<'tcx, I: Inliner<'tcx>>(
     check_inline::is_inline_valid_on_body(tcx, callee_body)?;
     inliner.check_callee_mir_body(callsite, callee_body, callee_attrs)?;
 
+    // Inferred checked conversions can be costly at unbounded callers. Only
+    // the ordinary non-generic case needs this additional profitability check.
+    if callee_body.basic_blocks.len() == 3
+        && matches!(callee_attrs.inline, InlineAttr::None)
+        && !tcx.sess.opts.unstable_opts.hint_mostly_unused
+        && !matches!(
+            tcx.sess.opts.unstable_opts.cross_crate_inline_threshold,
+            rustc_session::config::InliningThreshold::Always
+        )
+        && let [arg] = &args[..]
+        && callsite.callee.args.non_erasable_generics().next().is_none()
+        && let Some(limit) = crate::cross_crate_inline::guarded_cast_limit(tcx, callee_body)
+        && !crate::cross_crate_inline::bounded_argument(
+            &caller_body[callsite.block],
+            &arg.node,
+            limit,
+        )
+    {
+        return Err("checked cast without a known argument bound");
+    }
+
     let Ok(callee_body) = callsite.callee.try_instantiate_mir_and_normalize_erasing_regions(
         tcx,
         inliner.typing_env(),

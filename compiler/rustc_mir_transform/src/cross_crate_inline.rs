@@ -1,3 +1,4 @@
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_attr_ir::{InlineAttr, find_attr};
 use rustc_hir as hir;
 use rustc_hir::def::DefKind;
@@ -148,10 +149,93 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
         return checker.statements <= 2 * threshold;
     }
 
-    checker.calls == 0
+    let guarded_cast = checker.calls == 1
+        && checker.statements == 5
+        && matches!(tcx.sess.opts.optimize, OptLevel::Aggressive)
+        && guarded_cast_limit(tcx, mir).is_some();
+    (checker.calls == 0 || guarded_cast)
         && checker.resumes == 0
         && checker.landing_pads == 0
         && checker.statements <= threshold
+}
+
+// Only expose a three-block checked unsigned conversion. The sole call must be
+// the diverging panic on the failing edge. This does not elide the assertion.
+pub(super) fn guarded_cast_limit<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<u128> {
+    if body.arg_count != 1 || body.basic_blocks.len() != 3 {
+        return None;
+    }
+    let arg = body.args_iter().next()?;
+    if !matches!(body.local_decls[arg].ty.kind(), ty::Uint(_))
+        || !matches!(body.return_ty().kind(), ty::Uint(_))
+    {
+        return None;
+    }
+    let entry = &body[START_BLOCK];
+    let (discr, targets) = entry.terminator.kind.as_switch()?;
+    let (0, failure, success) = targets.as_static_if()? else { return None };
+    let (test, Rvalue::BinaryOp(BinOp::Le, operands)) = last_assignment(entry)? else {
+        return None;
+    };
+    if discr.place()? != *test || operands.0.place()?.as_local()? != arg {
+        return None;
+    }
+    let ok = &body[success];
+    let (dest, Rvalue::Cast(CastKind::IntToInt, value, _)) = last_assignment(ok)? else {
+        return None;
+    };
+    if dest.as_local()? != RETURN_PLACE
+        || value.place()?.as_local()? != arg
+        || !matches!(ok.terminator.kind, TerminatorKind::Return)
+    {
+        return None;
+    }
+    let TerminatorKind::Call { func, target: None, .. } = &body[failure].terminator.kind else {
+        return None;
+    };
+    if !tcx.is_lang_item(func.const_fn_def()?.0, LangItem::Panic) {
+        return None;
+    }
+    unsigned_bits(&operands.1)
+}
+
+fn unsigned_bits(operand: &Operand<'_>) -> Option<u128> {
+    let c = operand.constant()?.const_;
+    if !matches!(c.ty().kind(), ty::Uint(_)) {
+        return None;
+    }
+    let n = c.try_to_scalar_int()?;
+    Some(n.to_bits(n.size()))
+}
+
+fn last_assignment<'a, 'tcx>(
+    block: &'a BasicBlockData<'tcx>,
+) -> Option<&'a (Place<'tcx>, Rvalue<'tcx>)> {
+    for stmt in block.statements.iter().rev() {
+        match stmt.kind {
+            StatementKind::StorageDead(_) | StatementKind::Nop => continue,
+            _ => return stmt.kind.as_assign(),
+        }
+    }
+    None
+}
+
+// A cheap profitability test only. Keep the original MIR, including the
+// panic path, for subsequent optimizations to prove or disprove independently.
+pub(super) fn bounded_argument<'tcx>(
+    block: &BasicBlockData<'tcx>,
+    arg: &Operand<'tcx>,
+    limit: u128,
+) -> bool {
+    if let Some(value) = unsigned_bits(arg) {
+        return value <= limit;
+    }
+    let Some((place, Rvalue::BinaryOp(BinOp::BitAnd, operands))) = last_assignment(block) else {
+        return false;
+    };
+    place.as_local().is_some()
+        && arg.place() == Some(*place)
+        && unsigned_bits(&operands.1).is_some_and(|mask| mask <= limit)
 }
 
 // The threshold that CostChecker computes is balancing the desire to make more things
