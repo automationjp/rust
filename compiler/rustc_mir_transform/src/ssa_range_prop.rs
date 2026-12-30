@@ -218,6 +218,22 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         rhs: &Rvalue<'tcx>,
         location: Location,
     ) -> Option<(Place<'tcx>, WrappingRange, bool)> {
+        if let Rvalue::Cast(CastKind::IntToInt, Operand::Copy(input), to) = rhs {
+            let from = self.local_decls[input.as_local()?].ty;
+            let ty::Uint(src) = from.kind() else { return None };
+            let ty::Uint(dst) = to.kind() else { return None };
+            let pointer_bits = self.tcx.data_layout.pointer_size().bits();
+            let width = src.bit_width().unwrap_or(pointer_bits);
+            if width >= dst.bit_width().unwrap_or(pointer_bits) || !self.is_ssa(*input) {
+                return None;
+            }
+            // Zero extension preserves both bounds. Keep the cast itself since
+            // the destination has a different type, even for a singleton range.
+            let range = self
+                .get_range(input, location)
+                .unwrap_or_else(|| WrappingRange::full(rustc_abi::Size::from_bits(width)));
+            return (range.start <= range.end).then_some((*input, range, false));
+        }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };
         if !matches!(op, BinOp::Rem | BinOp::Div | BinOp::BitAnd | BinOp::Shr) {
             return None;

@@ -24,6 +24,26 @@ pub fn variable_shift(xs: &[u8], i: usize, n: u8) -> u8 {
     if i < 40 && xs.len() >= 10 { xs[i >> n] } else { 0 }
 }
 
+pub fn widened(xs: &[u8], i: u8) -> u8 {
+    if xs.len() >= 256 { xs[i as usize] } else { 0 }
+}
+
+pub fn widened_guard(xs: &[u8], i: u8) -> u8 {
+    if i < 10 && xs.len() >= 10 { xs[i as usize] } else { 0 }
+}
+
+pub fn widened_edge(xs: &[u8], i: u8) -> u8 {
+    if i <= 10 && xs.len() >= 10 { xs[i as usize] } else { 0 }
+}
+
+pub fn signed_input(xs: &[u8], i: i8) -> u8 {
+    if xs.len() >= 256 { xs[i as usize] } else { 0 }
+}
+
+pub fn truncated(xs: &[u8], i: u128) -> u8 {
+    if i >= (1u128 << 96) && xs.len() >= 10 { xs[i as usize] } else { 0 }
+}
+
 pub fn before_guard(xs: &[u8], i: usize) -> u8 {
     let index = i % 10;
     if xs.len() >= 10 { xs[index] } else { 0 }
@@ -43,6 +63,7 @@ pub fn divisor(xs: &[u8], i: usize, n: usize) -> u8 {
 
 fn main() {
     let data = black_box([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    let bytes: [u8; 256] = black_box(std::array::from_fn(|i| i as u8));
     match std::env::args().nth(1).as_deref() {
         Some("short") => {
             black_box(short(black_box(&data[..9]), 9));
@@ -56,6 +77,15 @@ fn main() {
         Some("variable_shift") => {
             black_box(variable_shift(black_box(&data[..10]), 20, black_box(1)));
         }
+        Some("widened_edge") => {
+            black_box(widened_edge(black_box(&data[..10]), 10));
+        }
+        Some("signed_input") => {
+            black_box(signed_input(black_box(&bytes), -1));
+        }
+        Some("truncated") => {
+            black_box(truncated(black_box(&data[..10]), (1u128 << 96) + 10));
+        }
         Some("zero") => {
             black_box(divisor(black_box(&data), 1, black_box(0)));
         }
@@ -63,6 +93,14 @@ fn main() {
             black_box(divisor(black_box(&data), 16, black_box(17)));
         }
         None => {
+            for i in 0..=u8::MAX {
+                assert_eq!(widened(&bytes, i), i);
+                assert_eq!(widened(&bytes[..255], i), 0);
+                assert_eq!(truncated(&bytes, (1u128 << 96) + i as u128), i);
+                let expected = if i < 10 { i + 1 } else { 0 };
+                assert_eq!(widened_guard(&data[..10], i), expected);
+                assert_eq!(widened_guard(&data[..9], i), 0);
+            }
             for len in 0..=data.len() {
                 let slice = black_box(&data[..len]);
                 for i in (0..=255).chain([usize::MAX]) {
