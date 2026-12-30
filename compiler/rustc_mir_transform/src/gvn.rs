@@ -1568,21 +1568,25 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                     self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
                 }
             }
-            // A bound limits the number of significant low bits. A sparse mask
-            // must preserve (or clear) all of them, not just the bound's set bits.
             (BinOp::BitAnd | BinOp::BitOr, Right(v), Left(mask))
             | (BinOp::BitAnd | BinOp::BitOr, Left(mask), Right(v))
                 if matches!(lhs_ty.kind(), ty::Uint(_)) =>
             {
                 let max = self.unsigned_upper_bound(v, layout.size)?;
-                let bits = u128::BITS - max.leading_zeros();
-                if mask.trailing_ones() >= bits {
+                // For an AND with a constant, the bound is the mask itself.
+                // Other producers can set any low bit up to their upper bound.
+                let possible = if matches!(self.get(v), Value::BinaryOp(BinOp::BitAnd, ..)) {
+                    max
+                } else {
+                    u128::MAX.checked_shr(max.leading_zeros()).unwrap_or(0)
+                };
+                if possible & mask == possible {
                     if op == BinOp::BitAnd {
                         v
                     } else {
                         self.insert_scalar(lhs_ty, Scalar::from_uint(mask, layout.size))
                     }
-                } else if op == BinOp::BitAnd && mask.trailing_zeros() >= bits {
+                } else if op == BinOp::BitAnd && possible & mask == 0 {
                     self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
                 } else {
                     return None;

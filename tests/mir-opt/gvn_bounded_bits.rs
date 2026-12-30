@@ -98,3 +98,67 @@ pub fn zero(x: u8) -> u32 {
 pub fn filled_miss(x: u8) -> u32 {
     (x as u32) | 254
 }
+
+// CHECK-LABEL: fn sparse_keep(
+// CHECK: _2 = BitAnd(
+// CHECK: _0 = copy _2;
+pub fn sparse_keep(x: u8) -> u8 {
+    (x & 0xa0) & 0xa5
+}
+
+// CHECK-LABEL: fn sparse_clear(
+// CHECK: _0 = const 0_u8;
+pub fn sparse_clear(x: u8) -> u8 {
+    0x0f & (0xa0 & x)
+}
+
+// CHECK-LABEL: fn sparse_fill(
+// CHECK: _0 = const 165_u8;
+pub fn sparse_fill(x: u8) -> u8 {
+    0xa5 | (x & 0xa0)
+}
+
+// CHECK-LABEL: fn sparse_call(
+// CHECK: copy _1() ->
+// CHECK: _0 = const 0_u8;
+pub fn sparse_call(f: fn() -> u8) -> u8 {
+    (f() & 0xa0) & 0x0f
+}
+
+// CHECK-LABEL: fn sparse_div(
+// CHECK: assert({{.*}}by zero
+// CHECK: _0 = const 0_u8;
+pub fn sparse_div(x: u8, n: u8) -> u8 {
+    ((x / n) & 0xa0) & 0x0f
+}
+
+// CHECK-LABEL: fn partial_keep(
+// CHECK: _0 = BitAnd(
+pub fn partial_keep(x: u8) -> u8 {
+    (x & 0xa0) & 0x85
+}
+
+// CHECK-LABEL: fn partial_fill(
+// CHECK: _0 = BitOr(
+pub fn partial_fill(x: u8) -> u8 {
+    (0xa0 & x) | 0x85
+}
+
+// CHECK-LABEL: fn remainder_bound(
+// CHECK: _0 = BitAnd(
+pub fn remainder_bound(x: u8) -> u8 {
+    // The upper bound is 0xa0, but x = 1 must return 1.
+    (x % 161) & 0x0f
+}
+
+// CHECK-LABEL: fn sparse_signed(
+// CHECK: _0 = BitAnd(
+pub fn sparse_signed(x: i16) -> i16 {
+    (x & 0xa0) & 0x0f
+}
+
+// CHECK-LABEL: fn variable_mask(
+// CHECK: _0 = BitAnd(
+pub fn variable_mask(x: u8, m: u8) -> u8 {
+    (x & m) & 0x0f
+}
