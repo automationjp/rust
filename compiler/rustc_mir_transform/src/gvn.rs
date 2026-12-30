@@ -1493,6 +1493,12 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 Value::BinaryOp(BinOp::Rem, _, divisor) => {
                     bits(divisor).and_then(|d| d.checked_sub(1)).is_some_and(fits)
                 }
+                // Zero extension cannot set any bits above the source width.
+                Value::Cast { kind: CastKind::IntToInt, value } => {
+                    self.unsigned_width(self.ty(value)).is_some_and(|width| {
+                        width < layout.size.bits() && fits(u128::MAX >> (128 - width))
+                    })
+                }
                 _ => false,
             }
         };
@@ -1615,6 +1621,11 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         }
     }
 
+    fn unsigned_width(&self, ty: Ty<'tcx>) -> Option<u64> {
+        let ty::Uint(uint) = ty.kind() else { return None };
+        Some(uint.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits()))
+    }
+
     fn simplify_cast(
         &mut self,
         initial_kind: &mut CastKind,
@@ -1689,6 +1700,17 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             if let Value::Cast { kind: inner_kind, value: inner_value } = self.get(value) {
                 let inner_from = self.ty(inner_value);
                 let new_kind = match (inner_kind, kind) {
+                    // Unsigned casts zero-extend or truncate. The intermediate
+                    // must retain every source bit needed by the final cast.
+                    (IntToInt, IntToInt)
+                        if let (Some(src), Some(mid), Some(dst)) = (
+                            self.unsigned_width(inner_from),
+                            self.unsigned_width(from),
+                            self.unsigned_width(to),
+                        ) && mid >= src.min(dst) =>
+                    {
+                        Some(IntToInt)
+                    }
                     // Even if there's a narrowing cast in here that's fine, because
                     // things like `*mut [i32] -> *mut i32 -> *const i32` and
                     // `*mut [i32] -> *const [i32] -> *const i32` can skip the middle in MIR.
