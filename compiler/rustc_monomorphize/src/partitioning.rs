@@ -405,29 +405,20 @@ fn merge_codegen_units<'tcx>(
         // For CGUs that contain the code of multiple modules because of the
         // merging done above, we use a concatenation of the names of all
         // contained CGUs.
-        let new_cgu_names = UnordMap::from(cgu_contents.items().map(
-            |(current_cgu_name, cgu_contents)| {
-                let mut cgu_contents: Vec<&str> =
-                    cgu_contents.iter().map(|s| s.as_str()).collect();
-
-                // Sort the names, so things are deterministic and easy to
-                // predict. We are sorting primitive `&str`s here so we can
-                // use unstable sort.
-                cgu_contents.sort_unstable();
-
-                (*current_cgu_name, cgu_contents.join("--"))
-            },
-        ));
-
         for cgu in codegen_units.iter_mut() {
-            if let Some(new_cgu_name) = new_cgu_names.get(&cgu.name()) {
+            // Each merged name is needed once. Keep only this unit's joined
+            // string alive while interning its final name.
+            if let Some(parts) = cgu_contents.remove(&cgu.name()) {
+                let mut names: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
+                names.sort_unstable();
+                let joined = names.join("--");
                 let new_cgu_name = if cx.tcx.sess.opts.unstable_opts.human_readable_cgu_names {
-                    Symbol::intern(&CodegenUnit::shorten_name(new_cgu_name))
+                    Symbol::intern(&CodegenUnit::shorten_name(&joined))
                 } else {
                     // If we don't require CGU names to be human-readable,
                     // we use a fixed length hash of the composite CGU name
                     // instead.
-                    Symbol::intern(&CodegenUnit::mangle_name(new_cgu_name))
+                    Symbol::intern(&CodegenUnit::mangle_name(&joined))
                 };
                 cgu.set_name(new_cgu_name);
             }
