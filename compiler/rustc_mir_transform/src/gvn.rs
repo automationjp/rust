@@ -1554,6 +1554,37 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             {
                 self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
             }
+            (BinOp::AddWithOverflow | BinOp::MulWithOverflow | BinOp::SubWithOverflow, a, b)
+                if matches!(lhs_ty.kind(), ty::Uint(_))
+                    && !matches!((a, b), (Left(_), Left(_))) =>
+            {
+                // Keep the result's value number and let the existing tuple
+                // handling below expose the proven false overflow flag.
+                let upper = |v| match v {
+                    Left(bits) => Some(bits),
+                    Right(index) => self.unsigned_upper_bound(index, layout.size),
+                };
+                let safe = match op {
+                    BinOp::SubWithOverflow => match (a, b) {
+                        (Right(x), Right(y)) => self.unsigned_ordered(y, x, false),
+                        (Left(limit), Right(y)) => unsigned_within_limit(y, limit, true),
+                        _ => false,
+                    },
+                    _ => {
+                        let (x, y) = (upper(a)?, upper(b)?);
+                        let bound = if op == BinOp::AddWithOverflow {
+                            x.checked_add(y)?
+                        } else {
+                            x.checked_mul(y)?
+                        };
+                        bound <= layout.size.unsigned_int_max()
+                    }
+                };
+                if !safe {
+                    return None;
+                }
+                self.insert(lhs_ty, Value::BinaryOp(op.overflowing_to_wrapping()?, lhs, rhs))
+            }
             (BinOp::Lt, _, Left(0)) | (BinOp::Gt, Left(0), _)
                 if matches!(lhs_ty.kind(), ty::Uint(_)) =>
             {
