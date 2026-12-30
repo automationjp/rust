@@ -1479,28 +1479,8 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             if !matches!(lhs_ty.kind(), ty::Uint(_)) {
                 return false;
             }
-            let bits = |i| {
-                let Value::Constant { value, .. } = self.get(i) else { return None };
-                value.try_to_bits(layout.size)
-            };
-            let fits = |max| max < limit || (inclusive && max == limit);
-            match self.get(index) {
-                // Even a non-contiguous mask provides an upper bound.
-                Value::BinaryOp(BinOp::BitAnd, x, y) => {
-                    [y, x].into_iter().filter_map(bits).any(fits)
-                }
-                // Only a known nonzero divisor bounds the remainder.
-                Value::BinaryOp(BinOp::Rem, _, divisor) => {
-                    bits(divisor).and_then(|d| d.checked_sub(1)).is_some_and(fits)
-                }
-                // Zero extension cannot set any bits above the source width.
-                Value::Cast { kind: CastKind::IntToInt, value } => {
-                    self.unsigned_width(self.ty(value)).is_some_and(|width| {
-                        width < layout.size.bits() && fits(u128::MAX >> (128 - width))
-                    })
-                }
-                _ => false,
-            }
+            self.unsigned_upper_bound(index, layout.size)
+                .is_some_and(|max| max < limit || (inclusive && max == limit))
         };
 
         let result = match (op, a, b) {
@@ -1616,10 +1596,16 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             {
                 self.insert_bool(false)
             }
+            (BinOp::Eq | BinOp::Ne, Right(v), Left(limit))
+            | (BinOp::Eq | BinOp::Ne, Left(limit), Right(v))
+                if limit != 0 && unsigned_within_limit(v, limit, false) =>
+            {
+                self.insert_bool(op == BinOp::Ne)
+            }
             // Comparison:
             // - if both operands can be computed as bits, just compare the bits;
             // - if we proved that both operands have the same value, we can insert true/false;
-            // - otherwise, do nothing, as we do not try to prove inequality.
+            // - otherwise, leave the comparison unchanged.
             (BinOp::Eq, Left(a), Left(b)) => self.insert_bool(a == b),
             (BinOp::Eq, a, b) if a == b => self.insert_bool(true),
             (BinOp::Ne, Left(a), Left(b)) => self.insert_bool(a != b),
@@ -1633,6 +1619,33 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             Some(self.insert_tuple(ty, &[result, false_val]))
         } else {
             Some(result)
+        }
+    }
+
+    // Inspect one producer only. The caller checks that its result is unsigned.
+    fn unsigned_upper_bound(&self, index: VnIndex, size: Size) -> Option<u128> {
+        let bits = |i| {
+            let Value::Constant { value, .. } = self.get(i) else { return None };
+            let scalar = value.try_to_scalar_int()?;
+            Some(scalar.to_bits(scalar.size()))
+        };
+        match self.get(index) {
+            // Even a non-contiguous mask provides an upper bound.
+            Value::BinaryOp(BinOp::BitAnd, x, y) => bits(y).or_else(|| bits(x)),
+            Value::BinaryOp(BinOp::Rem, _, divisor) => bits(divisor)?.checked_sub(1),
+            Value::BinaryOp(BinOp::Div, _, divisor) => {
+                size.unsigned_int_max().checked_div(bits(divisor)?)
+            }
+            Value::BinaryOp(BinOp::Shr, _, amount) => {
+                // Shift counts can have a different width and signedness.
+                let n = bits(amount)?;
+                (n < u128::from(size.bits())).then(|| size.unsigned_int_max() >> n)
+            }
+            Value::Cast { kind: CastKind::IntToInt, value } => {
+                let width = self.unsigned_width(self.ty(value))?;
+                (width < size.bits()).then(|| u128::MAX >> (128 - width))
+            }
+            _ => None,
         }
     }
 
