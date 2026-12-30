@@ -607,13 +607,14 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 self.ecx.eval_mir_constant(value, DUMMY_SP, None).discard_err()?
             }
             Aggregate(variant, ref fields) => {
-                let fields =
-                    fields.iter().map(|&f| self.eval_to_const(f)).collect::<Option<Vec<_>>>()?;
-                let variant = if ty.ty.is_enum() { Some(variant) } else { None };
+                // Reject unsupported layouts before collecting or evaluating fields.
                 let (BackendRepr::Scalar(..) | BackendRepr::ScalarPair { .. }) = ty.backend_repr
                 else {
                     return None;
                 };
+                let fields =
+                    fields.iter().map(|&f| self.eval_to_const(f)).collect::<Option<Vec<_>>>()?;
+                let variant = if ty.ty.is_enum() { Some(variant) } else { None };
                 let dest = self.ecx.allocate(ty, MemoryKind::Stack).discard_err()?;
                 let variant_dest = if let Some(variant) = variant {
                     self.ecx.project_downcast(&dest, variant).discard_err()?
@@ -794,9 +795,10 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         if let Some(op) = self.evaluated[index] {
             return op;
         }
-        let op = self.eval_to_const_inner(index);
-        self.evaluated[index] = Some(self.arena.alloc(op).as_ref());
-        self.evaluated[index].unwrap()
+        // Cache failures as Some(None) without reserving an OpTy in the arena.
+        let op = self.eval_to_const_inner(index).map(|op| &*self.arena.alloc(op));
+        self.evaluated[index] = Some(op);
+        op
     }
 
     /// Represent the *value* we obtain by dereferencing an `Address` value.
