@@ -101,7 +101,7 @@ use std::path::{Path, PathBuf};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_attr_ir::{InlineAttr, Linkage};
 use rustc_data_structures::either::Either;
-use rustc_data_structures::fx::{FxIndexMap, FxIndexSet};
+use rustc_data_structures::fx::{FxIndexMap, IndexEntry};
 use rustc_data_structures::sync::{par_join, par_map};
 use rustc_data_structures::unord::{UnordMap, UnordSet};
 use rustc_hir::def::DefKind;
@@ -250,25 +250,7 @@ fn place_mono_items<'tcx>(
         cgu.items_mut()
             .insert(mono_item, MonoItemData { inlined: false, linkage, visibility, size_estimate });
 
-        // Get all inlined items that are reachable from `mono_item` without
-        // going via another root item. This includes drop-glue, functions from
-        // external crates, and local functions the definition of which is
-        // marked with `#[inline]`.
-        let mut reachable_inlined_items = FxIndexSet::default();
-        get_reachable_inlined_items(cx.tcx, mono_item, cx.usage_map, &mut reachable_inlined_items);
-
-        // Add those inlined items. It's possible an inlined item is reachable
-        // from multiple root items within a CGU, which is fine, it just means
-        // the `insert` will be a no-op.
-        for inlined_item in reachable_inlined_items {
-            // This is a CGU-private copy.
-            cgu.items_mut().entry(inlined_item).or_insert_with(|| MonoItemData {
-                inlined: true,
-                linkage: Linkage::Internal,
-                visibility: Visibility::Default,
-                size_estimate: inlined_item.size_estimate(cx.tcx),
-            });
-        }
+        place_inlined_items(cx.tcx, mono_item, cx.usage_map, cgu);
     }
 
     // Always ensure we have at least one CGU; otherwise, if we have a
@@ -287,16 +269,23 @@ fn place_mono_items<'tcx>(
 
     return PlacedMonoItems { codegen_units, internalization_candidates };
 
-    fn get_reachable_inlined_items<'tcx>(
+    fn place_inlined_items<'tcx>(
         tcx: TyCtxt<'tcx>,
         item: MonoItem<'tcx>,
         usage_map: &UsageMap<'tcx>,
-        visited: &mut FxIndexSet<MonoItem<'tcx>>,
+        cgu: &mut CodegenUnit<'tcx>,
     ) {
         usage_map.for_each_inlined_used_item(tcx, item, |inlined_item| {
-            let is_new = visited.insert(inlined_item);
-            if is_new {
-                get_reachable_inlined_items(tcx, inlined_item, usage_map, visited);
+            // Each CGU needs its own copy, but roots in the same CGU can share
+            // a traversal. Mark the item before descending to break cycles.
+            if let IndexEntry::Vacant(entry) = cgu.items_mut().entry(inlined_item) {
+                entry.insert(MonoItemData {
+                    inlined: true,
+                    linkage: Linkage::Internal,
+                    visibility: Visibility::Default,
+                    size_estimate: inlined_item.size_estimate(tcx),
+                });
+                place_inlined_items(tcx, inlined_item, usage_map, cgu);
             }
         });
     }
