@@ -136,6 +136,7 @@ struct PlacedMonoItems<'tcx> {
     codegen_units: Vec<CodegenUnit<'tcx>>,
 
     internalization_candidates: UnordSet<MonoItem<'tcx>>,
+    has_inlined_items: bool,
 }
 
 // The output CGUs are sorted by name.
@@ -150,7 +151,7 @@ fn partition<'tcx>(
 
     // Place all mono items into a codegen unit. `place_mono_items` is
     // responsible for initializing the CGU size estimates.
-    let PlacedMonoItems { mut codegen_units, internalization_candidates } = {
+    let PlacedMonoItems { mut codegen_units, internalization_candidates, has_inlined_items } = {
         let _prof_timer = tcx.prof.generic_activity("cgu_partitioning_place_items");
         let placed = place_mono_items(cx, mono_items);
 
@@ -164,7 +165,7 @@ fn partition<'tcx>(
     // estimates.
     {
         let _prof_timer = tcx.prof.generic_activity("cgu_partitioning_merge_cgus");
-        merge_codegen_units(cx, &mut codegen_units);
+        merge_codegen_units(cx, &mut codegen_units, has_inlined_items);
         debug_dump(tcx, "MERGE", &codegen_units);
     }
 
@@ -203,6 +204,7 @@ fn place_mono_items<'tcx>(
     // Linking dead code skips internalization, so no candidates will be consumed.
     let collect_candidates = !cx.tcx.sess.link_dead_code();
     let mut internalization_candidates = UnordSet::default();
+    let mut has_inlined_items = false;
 
     // Determine if monomorphizations instantiated in this crate will be made
     // available to downstream crates. This depends on whether we are in
@@ -252,7 +254,11 @@ fn place_mono_items<'tcx>(
         cgu.items_mut()
             .insert(mono_item, MonoItemData { inlined: false, linkage, visibility, size_estimate });
 
+        // The recursive traversal only inserts new local copies. Record the
+        // first insertion without a separate scan of every unit's items.
+        let before = cgu.items().len();
         place_inlined_items(cx.tcx, mono_item, cx.usage_map, cgu);
+        has_inlined_items |= cgu.items().len() != before;
     }
 
     // Always ensure we have at least one CGU; otherwise, if we have a
@@ -269,7 +275,7 @@ fn place_mono_items<'tcx>(
         cgu.compute_size_estimate();
     }
 
-    return PlacedMonoItems { codegen_units, internalization_candidates };
+    return PlacedMonoItems { codegen_units, internalization_candidates, has_inlined_items };
 
     fn place_inlined_items<'tcx>(
         tcx: TyCtxt<'tcx>,
@@ -312,6 +318,7 @@ fn restore_size_order(cgus: &mut [CodegenUnit<'_>], index: usize) {
 fn merge_codegen_units<'tcx>(
     cx: &PartitioningCx<'_, 'tcx>,
     codegen_units: &mut Vec<CodegenUnit<'tcx>>,
+    has_inlined_items: bool,
 ) {
     assert!(cx.tcx.sess.codegen_units().as_usize() >= 1);
 
@@ -340,23 +347,24 @@ fn merge_codegen_units<'tcx>(
         codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
     }
     while codegen_units.len() > max_codegen_units {
-        let cgu_dst = &codegen_units[max_codegen_units - 1];
-
-        // Find the CGU that overlaps the most with `cgu_dst`. In the case of a
-        // tie, favour the earlier (bigger) CGU.
-        let mut max_overlap = 0;
+        // With no local copies all overlap scores are zero, even after
+        // merging. In a tie the first candidate wins. Likewise, the last
+        // remaining candidate never needs a score.
         let mut max_overlap_i = max_codegen_units;
-        for (i, cgu_src) in codegen_units.iter().enumerate().skip(max_codegen_units) {
-            if cgu_src.size_estimate() <= max_overlap {
-                // None of the remaining overlaps can exceed `max_overlap`, so
-                // stop looking.
-                break;
-            }
+        if has_inlined_items && codegen_units.len() - max_codegen_units > 1 {
+            let cgu_dst = &codegen_units[max_codegen_units - 1];
+            let mut max_overlap = 0;
+            for (i, cgu_src) in codegen_units.iter().enumerate().skip(max_codegen_units) {
+                if cgu_src.size_estimate() <= max_overlap {
+                    // None of the remaining overlaps can exceed `max_overlap`.
+                    break;
+                }
 
-            let overlap = compute_inlined_overlap(cgu_dst, cgu_src);
-            if overlap > max_overlap {
-                max_overlap = overlap;
-                max_overlap_i = i;
+                let overlap = compute_inlined_overlap(cgu_dst, cgu_src);
+                if overlap > max_overlap {
+                    max_overlap = overlap;
+                    max_overlap_i = i;
+                }
             }
         }
 
