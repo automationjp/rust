@@ -137,11 +137,18 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         }
         let Some((input, op, bits, max)) = self.comparison(rhs) else { return };
 
+        // Carry the other endpoint through nested guards, e.g. x >= 8 && x < 16.
+        let source = Location { block: bb, statement_index: data.statements.len() };
+        let prior = self.get_range(&input, source);
         // Only record facts for an edge that is the sole entry to its target.
         let mut record = |outcome: bool, start, end| {
             let target = if case == u128::from(outcome) { hit } else { miss };
-            if target != bb && target != START_BLOCK && self.has_unique_predecessor(target) {
-                self.insert_range(input, target.start_location(), WrappingRange { start, end });
+            if target != bb
+                && target != START_BLOCK
+                && self.has_unique_predecessor(target)
+                && let Some(range) = narrow_range(prior, WrappingRange { start, end })
+            {
+                self.insert_range(input, target.start_location(), range);
             }
         };
         if matches!(op, BinOp::Eq | BinOp::Ne) {
@@ -153,9 +160,23 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
     }
 
     fn simplify_comparison(&self, rhs: &Rvalue<'tcx>, location: Location) -> Option<bool> {
+        if let Rvalue::BinaryOp(op, operands) = rhs
+            && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+            && let (Operand::Copy(left), Operand::Copy(right)) = operands.as_ref()
+        {
+            // Separate guards on the index and length can imply index < length.
+            let ty = self.local_decls[left.as_local()?].ty;
+            if !matches!(ty.kind(), ty::Uint(_)) || ty != self.local_decls[right.as_local()?].ty {
+                return None;
+            }
+            // Only SSA places are entered into the range map.
+            let a = self.get_range(left, location)?;
+            let b = self.get_range(right, location)?;
+            return test_ranges(*op, a, b);
+        }
         let (input, op, bits, _) = self.comparison(rhs)?;
         let range = self.get_range(&input, location)?;
-        test_range(op, bits, range)
+        test_ranges(op, range, WrappingRange { start: bits, end: bits })
     }
 
     /// Get the known range at the location.
@@ -204,18 +225,27 @@ fn split_unsigned(op: BinOp, bits: u128, max: u128) -> Option<(bool, u128)> {
     Some((matches!(op, BinOp::Lt | BinOp::Le), last))
 }
 
-fn test_range(op: BinOp, bits: u128, range: WrappingRange) -> Option<bool> {
-    let WrappingRange { start, end } = range;
-    if start > end {
+fn narrow_range(prior: Option<WrappingRange>, next: WrappingRange) -> Option<WrappingRange> {
+    let Some(old) = prior else { return Some(next) };
+    if old.start > old.end {
+        return Some(next);
+    }
+    let start = old.start.max(next.start);
+    let end = old.end.min(next.end);
+    (start <= end).then_some(WrappingRange { start, end })
+}
+
+fn test_ranges(op: BinOp, a: WrappingRange, b: WrappingRange) -> Option<bool> {
+    if a.start > a.end || b.start > b.end {
         return None;
     }
     match op {
-        BinOp::Eq | BinOp::Ne if bits < start || bits > end => Some(op == BinOp::Ne),
-        BinOp::Eq | BinOp::Ne if start == end => Some(op == BinOp::Eq),
-        BinOp::Lt | BinOp::Ge if end < bits => Some(op == BinOp::Lt),
-        BinOp::Lt | BinOp::Ge if start >= bits => Some(op == BinOp::Ge),
-        BinOp::Le | BinOp::Gt if end <= bits => Some(op == BinOp::Le),
-        BinOp::Le | BinOp::Gt if start > bits => Some(op == BinOp::Gt),
+        BinOp::Eq | BinOp::Ne if a.end < b.start || b.end < a.start => Some(op == BinOp::Ne),
+        BinOp::Eq | BinOp::Ne if a.start == a.end && b.start == b.end => Some(op == BinOp::Eq),
+        BinOp::Lt | BinOp::Ge if a.end < b.start => Some(op == BinOp::Lt),
+        BinOp::Lt | BinOp::Ge if a.start >= b.end => Some(op == BinOp::Ge),
+        BinOp::Le | BinOp::Gt if a.end <= b.start => Some(op == BinOp::Le),
+        BinOp::Le | BinOp::Gt if a.start > b.end => Some(op == BinOp::Gt),
         _ => None,
     }
 }

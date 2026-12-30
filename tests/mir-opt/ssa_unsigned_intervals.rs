@@ -54,3 +54,45 @@ pub fn join(x: u32, flag: bool) -> bool {
 pub fn different_local(x: u32, y: u32) -> bool {
     if x >= 40 { y > 20 } else { false }
 }
+
+// CHECK-LABEL: fn disjoint(
+// CHECK: _0 = const true;
+pub fn disjoint(x: u8, y: u8) -> bool {
+    if x >= 4 || y < 4 { false } else { x < y }
+}
+
+// CHECK-LABEL: fn nested(
+// CHECK: _0 = const true;
+pub fn nested(x: u16) -> bool {
+    if x >= 8 && x < 16 { x > 4 } else { false }
+}
+
+// CHECK-LABEL: fn point(
+// CHECK: _0 = const 13_u32;
+pub fn point(x: u32) -> u32 {
+    if x >= 13 && x <= 13 { x } else { 1 }
+}
+
+// CHECK-LABEL: fn separated(
+// CHECK: _0 = const true;
+pub fn separated(x: u64, y: u64) -> bool {
+    if x < 10 && y > 10 { x != y } else { false }
+}
+
+// CHECK-LABEL: fn touching(
+// CHECK: _0 = const true;
+pub fn touching(x: u32, y: u32) -> bool {
+    if x <= 4 && y >= 4 { x <= y } else { false }
+}
+
+// CHECK-LABEL: fn overlap(
+// CHECK: _0 = Lt(copy _1, copy _2);
+pub fn overlap(x: u32, y: u32) -> bool {
+    if x <= 4 && y >= 4 { x < y } else { false }
+}
+
+// CHECK-LABEL: fn signed_pair(
+// CHECK: _0 = Lt(copy _1, copy _2);
+pub fn signed_pair(x: i32, y: i32) -> bool {
+    if x < 4 && y >= 4 { x < y } else { false }
+}

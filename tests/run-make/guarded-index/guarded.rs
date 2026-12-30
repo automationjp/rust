@@ -12,6 +12,14 @@ pub fn unrelated(xs: &[u8], ys: &[u8]) -> u8 {
     if xs.len() < 8 { 0 } else { ys[6] }
 }
 
+pub fn window(xs: &[u8], i: usize) -> u8 {
+    if i >= 4 || xs.len() < 4 { 0 } else { xs[i] }
+}
+
+pub fn overlap(xs: &[u8], i: usize) -> u8 {
+    if i >= 5 || xs.len() < 4 { 0 } else { xs[i] }
+}
+
 fn main() {
     let bytes = black_box([13, 7, 23, 29, 17, 11, 19, 41, 37]);
     match std::env::args().nth(1).as_deref() {
@@ -21,6 +29,9 @@ fn main() {
         Some("other") => {
             black_box(unrelated(black_box(&bytes), black_box(&bytes[..6])));
         }
+        Some("overlap") => {
+            black_box(overlap(black_box(&bytes[..4]), black_box(4)));
+        }
         None => {
             for n in 0..=bytes.len() {
                 let xs = black_box(&bytes[..n]);
@@ -29,6 +40,14 @@ fn main() {
                 assert_eq!(unrelated(xs, &bytes), expected);
                 if n != 6 {
                     assert_eq!(insufficient(xs), if n >= 7 { 19 } else { 0 });
+                }
+                for i in (0..10).chain([usize::MAX]) {
+                    let expected = if n >= 4 && i < 4 { bytes[i] } else { 0 };
+                    assert_eq!(window(xs, black_box(i)), expected);
+                    if (n, i) != (4, 4) {
+                        let expected = if n >= 4 && i < 5 { bytes[i] } else { 0 };
+                        assert_eq!(overlap(xs, black_box(i)), expected);
+                    }
                 }
             }
         }
