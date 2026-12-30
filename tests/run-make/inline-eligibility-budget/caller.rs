@@ -19,3 +19,11 @@ pub fn call(x: u32) -> u32 {
 pub fn consecutive(x: u32) -> u32 {
     budget::straight(x)
 }
+
+pub fn at_cast_limit(x: u32) -> u8 {
+    budget::checked(x & 255)
+}
+
+pub fn over_cast_limit(x: u32) -> u8 {
+    budget::extra_step(x & 255)
+}

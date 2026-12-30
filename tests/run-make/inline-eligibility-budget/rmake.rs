@@ -1,7 +1,7 @@
 use run_make_support::{rfs, rustc};
 
 fn main() {
-    for threshold in [2, 3, 4, 7, 8, 9, 10, 32] {
+    for threshold in [2, 3, 4, 5, 6, 7, 8, 9, 10, 32] {
         rustc()
             .input("budget.rs")
             .crate_type("rlib")
@@ -24,6 +24,10 @@ fn main() {
         assert_eq!(body("large").contains("over_limit("), threshold < 4, "{threshold}\n{mir}");
         assert_eq!(body("many_blocks").contains("branches("), threshold < 10, "{threshold}\n{mir}");
         assert_eq!(body("consecutive").contains("straight("), threshold < 8, "{threshold}\n{mir}");
+        let conversion = body("at_cast_limit");
+        assert_eq!(conversion.contains("checked("), threshold < 5, "{threshold}\n{mir}");
+        assert_eq!(conversion.contains("as u8 (IntToInt)"), threshold >= 5, "{threshold}\n{mir}");
+        assert!(body("over_cast_limit").contains("extra_step("), "{threshold}\n{mir}");
         assert!(body("call").contains("non_leaf("), "{threshold}\n{mir}");
     }
 }
