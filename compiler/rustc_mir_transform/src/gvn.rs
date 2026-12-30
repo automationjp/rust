@@ -1557,6 +1557,44 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             {
                 self.insert_scalar(lhs_ty, Scalar::from_uint(ones, layout.size))
             }
+            // When the divisor exceeds every possible dividend, the quotient
+            // is zero and the remainder is the dividend. This excludes zero divisors.
+            (BinOp::Div | BinOp::Rem, Right(v), Left(divisor))
+                if unsigned_within_limit(v, divisor, false) =>
+            {
+                if op == BinOp::Rem {
+                    v
+                } else {
+                    self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
+                }
+            }
+            // A bound limits the number of significant low bits. A sparse mask
+            // must preserve (or clear) all of them, not just the bound's set bits.
+            (BinOp::BitAnd | BinOp::BitOr, Right(v), Left(mask))
+            | (BinOp::BitAnd | BinOp::BitOr, Left(mask), Right(v))
+                if matches!(lhs_ty.kind(), ty::Uint(_)) =>
+            {
+                let max = self.unsigned_upper_bound(v, layout.size)?;
+                let bits = u128::BITS - max.leading_zeros();
+                if mask.trailing_ones() >= bits {
+                    if op == BinOp::BitAnd {
+                        v
+                    } else {
+                        self.insert_scalar(lhs_ty, Scalar::from_uint(mask, layout.size))
+                    }
+                } else if op == BinOp::BitAnd && mask.trailing_zeros() >= bits {
+                    self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
+                } else {
+                    return None;
+                }
+            }
+            (BinOp::Shr, Right(v), Left(n))
+                if matches!(lhs_ty.kind(), ty::Uint(_))
+                    && n < u128::from(layout.size.bits())
+                    && self.unsigned_upper_bound(v, layout.size)? >> n == 0 =>
+            {
+                self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
+            }
             // Sub/Xor with itself.
             (BinOp::Sub | BinOp::SubWithOverflow | BinOp::SubUnchecked | BinOp::BitXor, a, b)
                 if a == b =>
