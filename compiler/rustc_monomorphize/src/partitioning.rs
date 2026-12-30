@@ -200,6 +200,8 @@ fn place_mono_items<'tcx>(
 ) -> PlacedMonoItems<'tcx> {
     let mut codegen_units = UnordMap::default();
     let is_incremental_build = cx.tcx.sess.opts.incremental.is_some();
+    // Linking dead code skips internalization, so no candidates will be consumed.
+    let collect_candidates = !cx.tcx.sess.link_dead_code();
     let mut internalization_candidates = UnordSet::default();
 
     // Determine if monomorphizations instantiated in this crate will be made
@@ -242,7 +244,7 @@ fn place_mono_items<'tcx>(
             always_export_generics,
         );
 
-        if visibility == Visibility::Hidden && can_be_internalized {
+        if collect_candidates && visibility == Visibility::Hidden && can_be_internalized {
             internalization_candidates.insert(mono_item);
         }
         let size_estimate = mono_item.size_estimate(cx.tcx);
@@ -495,6 +497,11 @@ fn internalize_symbols<'tcx>(
     codegen_units: &mut [CodegenUnit<'tcx>],
     internalization_candidates: UnordSet<MonoItem<'tcx>>,
 ) {
+    // Avoid building the placement map for units containing only exports and local copies.
+    if internalization_candidates.is_empty() {
+        return;
+    }
+
     /// For symbol internalization, we need to know whether a symbol/mono-item
     /// is used from outside the codegen unit it is defined in. This type is
     /// used to keep track of that.
