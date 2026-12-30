@@ -1556,6 +1556,11 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             {
                 self.insert_bool(true)
             }
+            (BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge, a, b)
+                if a == b && matches!(lhs_ty.kind(), ty::Int(_) | ty::Uint(_)) =>
+            {
+                self.insert_bool(matches!(op, BinOp::Le | BinOp::Ge))
+            }
             // Comparison:
             // - if both operands can be computed as bits, just compare the bits;
             // - if we proved that both operands have the same value, we can insert true/false;
