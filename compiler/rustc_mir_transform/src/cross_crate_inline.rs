@@ -8,7 +8,6 @@ use rustc_middle::query::Providers;
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_session::config::{InliningThreshold, OptLevel};
 use rustc_span::{bug, sym};
-use smallvec::SmallVec;
 
 use crate::{inline, pass_manager as pm};
 
@@ -69,36 +68,37 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     let reliable_f16 = tcx.sess.config.contains(&(sym::target_has_reliable_f16, None));
     let reliable_f128 = tcx.sess.config.contains(&(sym::target_has_reliable_f128, None));
     if !reliable_f16 || !reliable_f128 {
-        let mut tys: SmallVec<[_; 8]> = Default::default();
-        if is_closure {
+        // FIXME(f16,f128): inline on affected targets to avoid codegen for
+        // unused functions when building `core`. Inspect the existing type
+        // lists directly, including signatures longer than eight types.
+        let unreliable = |ty| {
+            (!reliable_f16 && ty == tcx.types.f16) || (!reliable_f128 && ty == tcx.types.f128)
+        };
+        let needs_inline = if is_closure {
             let closure_ty = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
             match closure_ty.kind() {
                 ty::Closure(_, args) => {
                     let sig = args.as_closure().sig().skip_binder();
-                    tys.extend(sig.inputs()[0].tuple_fields());
-                    tys.push(sig.output());
+                    sig.inputs()[0].tuple_fields().iter().any(unreliable)
+                        || unreliable(sig.output())
                 }
                 ty::Coroutine(_, args) => {
                     let sig = args.as_coroutine().sig();
-                    tys.extend([sig.resume_ty, sig.yield_ty, sig.return_ty]);
+                    [sig.resume_ty, sig.yield_ty, sig.return_ty].into_iter().any(unreliable)
                 }
                 ty::CoroutineClosure(_, args) => {
                     let sig = args.as_coroutine_closure().coroutine_closure_sig().skip_binder();
-                    tys.extend([sig.resume_ty, sig.yield_ty, sig.return_ty]);
-                    tys.extend(sig.tupled_inputs_ty.tuple_fields());
+                    [sig.resume_ty, sig.yield_ty, sig.return_ty].into_iter().any(unreliable)
+                        || sig.tupled_inputs_ty.tuple_fields().iter().any(unreliable)
                 }
                 _ => bug!("expected closure type, got {closure_ty:?}"),
             }
         } else {
             let sig = tcx.fn_sig(def_id).instantiate_identity().skip_norm_wip();
-            tys.extend(sig.inputs_and_output().skip_binder());
-        }
-        for ty in tys {
-            // FIXME(f16,f128): in order to avoid crashes building `core`, inline on targets that
-            // have issues to skip codegen if the function is not used.
-            if (!reliable_f16 && ty == tcx.types.f16) || (!reliable_f128 && ty == tcx.types.f128) {
-                return true;
-            }
+            sig.inputs_and_output().skip_binder().iter().any(unreliable)
+        };
+        if needs_inline {
+            return true;
         }
     }
 
@@ -115,10 +115,10 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     // Don't do any inference if codegen optimizations are disabled and also MIR inlining is not
     // enabled. This ensures that we do inference even if someone only passes -Zinline-mir,
     // which is less confusing than having to also enable -Copt-level=1.
-    let inliner_will_run =
-        pm::should_run_pass(&inline::Inline, &pm::PassCtx::for_body(tcx, def_id.to_def_id()))
-            || inline::ForceInline::should_run_pass_for_callee(tcx, def_id.to_def_id());
-    if matches!(tcx.sess.opts.optimize, OptLevel::No) && !inliner_will_run {
+    if matches!(tcx.sess.opts.optimize, OptLevel::No)
+        && !pm::should_run_pass(&inline::Inline, &pm::PassCtx::for_body(tcx, def_id.to_def_id()))
+        && !inline::ForceInline::should_run_pass_for_callee(tcx, def_id.to_def_id())
+    {
         return false;
     }
 
