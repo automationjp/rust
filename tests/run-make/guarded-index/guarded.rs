@@ -1,0 +1,37 @@
+use std::hint::black_box;
+
+pub fn guarded(xs: &[u8]) -> u8 {
+    if xs.len() < 8 { 0 } else { xs[6] }
+}
+
+pub fn insufficient(xs: &[u8]) -> u8 {
+    if xs.len() < 6 { 0 } else { xs[6] }
+}
+
+pub fn unrelated(xs: &[u8], ys: &[u8]) -> u8 {
+    if xs.len() < 8 { 0 } else { ys[6] }
+}
+
+fn main() {
+    let bytes = black_box([13, 7, 23, 29, 17, 11, 19, 41, 37]);
+    match std::env::args().nth(1).as_deref() {
+        Some("short") => {
+            black_box(insufficient(black_box(&bytes[..6])));
+        }
+        Some("other") => {
+            black_box(unrelated(black_box(&bytes), black_box(&bytes[..6])));
+        }
+        None => {
+            for n in 0..=bytes.len() {
+                let xs = black_box(&bytes[..n]);
+                let expected = if n >= 8 { 19 } else { 0 };
+                assert_eq!(guarded(xs), expected);
+                assert_eq!(unrelated(xs, &bytes), expected);
+                if n != 6 {
+                    assert_eq!(insufficient(xs), if n >= 7 { 19 } else { 0 });
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+}

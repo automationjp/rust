@@ -67,7 +67,7 @@ pub fn overwritten(mut x: u32, change: bool) -> u32 {
 
 // A length check can make a subsequent indexing condition constant.
 // CHECK-LABEL: fn checked_len(
-// CHECK: _0 = Lt(const 4_usize, const 10_usize);
+// CHECK: _0 = const true;
 pub fn checked_len(len: usize) -> bool {
     if len != 10 {
         return false;
