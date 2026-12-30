@@ -343,7 +343,10 @@ fn merge_codegen_units<'tcx>(
     // then at least one of the biggest N will have to grow. codegen_units[N-1]
     // is the smallest of those, and so has the most room to grow.
     let max_codegen_units = cx.tcx.sess.codegen_units().as_usize();
-    if codegen_units.len() > max_codegen_units {
+    let incremental = cx.tcx.sess.opts.incremental.is_some();
+    let needs_merge = codegen_units.len() > max_codegen_units;
+    // Non-incremental suffixes follow size order even when no units are combined.
+    if needs_merge || !incremental {
         codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
     }
     while codegen_units.len() > max_codegen_units {
@@ -383,7 +386,7 @@ fn merge_codegen_units<'tcx>(
         cgu_dst.items_mut().append(cgu_src.items_mut());
         cgu_dst.compute_size_estimate();
 
-        if cx.tcx.sess.opts.incremental.is_some() {
+        if incremental {
             let src_names = cgu_contents.remove(&cgu_src.name());
             let dst_names =
                 cgu_contents.entry(cgu_dst.name()).or_insert_with(|| vec![cgu_dst.name()]);
@@ -393,7 +396,9 @@ fn merge_codegen_units<'tcx>(
             }
         }
 
-        if more_merges {
+        // On the final merge the source was the last unit. Only the
+        // destination can be out of order before assigning numeric suffixes.
+        if more_merges || !incremental {
             restore_size_order(codegen_units, max_codegen_units - 1);
         }
     }
@@ -414,11 +419,7 @@ fn merge_codegen_units<'tcx>(
     // the `compiler_builtins` crate sets `codegen-units = 10000` and it's
     // critical they aren't merged. Also, some tests use explicit small values
     // and likewise won't work if small CGUs are merged.
-    // Non-incremental names also require size order, even if no tiny units merge.
-    if cx.tcx.sess.opts.incremental.is_none() {
-        codegen_units.sort_by_key(|cgu| cmp::Reverse(cgu.size_estimate()));
-    }
-    while cx.tcx.sess.opts.incremental.is_none()
+    while !incremental
         && matches!(cx.tcx.sess.codegen_units(), CodegenUnits::Default(_))
         && codegen_units.len() > 1
         && codegen_units.last().unwrap().size_estimate() < NON_INCR_MIN_CGU_SIZE
@@ -436,7 +437,7 @@ fn merge_codegen_units<'tcx>(
     }
 
     // Rename the newly merged CGUs.
-    if cx.tcx.sess.opts.incremental.is_some() {
+    if incremental {
         // If we are doing incremental compilation, we want CGU names to
         // reflect the path of the source level module they correspond to.
         // For CGUs that contain the code of multiple modules because of the
@@ -468,8 +469,10 @@ fn merge_codegen_units<'tcx>(
             )));
         }
 
-        // A sorted order here ensures what follows can be deterministic.
-        codegen_units.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+        // Unmerged incremental units still have their original names and order.
+        if needs_merge {
+            codegen_units.sort_by(|a, b| a.name().as_str().cmp(b.name().as_str()));
+        }
     } else {
         // When compiling non-incrementally, we rename the CGUS so they have
         // identical names except for the numeric suffix, something like
