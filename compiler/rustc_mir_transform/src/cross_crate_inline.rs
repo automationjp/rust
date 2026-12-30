@@ -134,29 +134,36 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     };
 
     let mir = tcx.optimized_mir(def_id);
+    // Keep the double budget for closures. Applying the leaf check or a
+    // lower threshold here previously grew some binaries by 1-4%.
+    let limit = if is_closure { 2 * threshold } else { threshold };
+    // Each block contributes at least its terminator.
+    if mir.basic_blocks.len() > limit {
+        return false;
+    }
+    let allowed_calls = usize::from(
+        mir.basic_blocks.len() == 3 && matches!(tcx.sess.opts.optimize, OptLevel::Aggressive),
+    );
     let mut checker =
         CostChecker { tcx, callee_body: mir, calls: 0, statements: 0, landing_pads: 0, resumes: 0 };
-    checker.visit_body(mir);
 
-    // We used to inline all closures, which caused some CGUs to be unreasonably large. By excluding
-    // overly large closures from inlining we shrink a lot of binaries and also save compile times
-    // by having more similar CGU sizes.
-    if is_closure {
-        // 200 (2x the default threshold) empirically gave the best tradeoff at the time of writing.
-        // Using the leaf check below and/or a lower threshold like 100 instead of 200 resulted in
-        // 1-4% larger binary sizes, while only further improving compile times of one benchmark. So
-        // maybe we can find a better heuristic in the future?
-        return checker.statements <= 2 * threshold;
+    // These counts never decrease. Skip the rest of the body as soon as
+    // even a checked conversion cannot qualify.
+    for (bb, data) in mir.basic_blocks.iter_enumerated() {
+        checker.visit_basic_block_data(bb, data);
+        if checker.statements > limit {
+            return false;
+        }
+        if !is_closure
+            && (checker.calls > allowed_calls || checker.resumes != 0 || checker.landing_pads != 0)
+        {
+            return false;
+        }
     }
 
-    let guarded_cast = checker.calls == 1
-        && checker.statements == 5
-        && matches!(tcx.sess.opts.optimize, OptLevel::Aggressive)
-        && guarded_cast_limit(tcx, mir).is_some();
-    (checker.calls == 0 || guarded_cast)
-        && checker.resumes == 0
-        && checker.landing_pads == 0
-        && checker.statements <= threshold
+    is_closure
+        || checker.calls == 0
+        || (checker.statements == 5 && guarded_cast_limit(tcx, mir).is_some())
 }
 
 // Only expose a three-block checked unsigned conversion. The sole call must be
