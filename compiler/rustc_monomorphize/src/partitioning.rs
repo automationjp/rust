@@ -302,9 +302,8 @@ fn merge_codegen_units<'tcx>(
     // A sorted order here ensures merging is deterministic.
     assert!(codegen_units.is_sorted_by(|a, b| a.name().as_str() <= b.name().as_str()));
 
-    // This map keeps track of what got merged into what.
-    let mut cgu_contents: UnordMap<Symbol, Vec<Symbol>> =
-        codegen_units.iter().map(|cgu| (cgu.name(), vec![cgu.name()])).collect();
+    // Only merged incremental CGUs need their original module names.
+    let mut cgu_contents: UnordMap<Symbol, Vec<Symbol>> = UnordMap::default();
 
     // If N is the maximum number of CGUs, and the CGUs are sorted from largest
     // to smallest, we repeatedly find which CGU in codegen_units[N..] has the
@@ -354,10 +353,15 @@ fn merge_codegen_units<'tcx>(
         cgu_dst.items_mut().append(cgu_src.items_mut());
         cgu_dst.compute_size_estimate();
 
-        // Record that `cgu_dst` now contains all the stuff that was in
-        // `cgu_src` before.
-        let mut consumed_cgu_names = cgu_contents.remove(&cgu_src.name()).unwrap();
-        cgu_contents.get_mut(&cgu_dst.name()).unwrap().append(&mut consumed_cgu_names);
+        if cx.tcx.sess.opts.incremental.is_some() {
+            let src_names = cgu_contents.remove(&cgu_src.name());
+            let dst_names =
+                cgu_contents.entry(cgu_dst.name()).or_insert_with(|| vec![cgu_dst.name()]);
+            match src_names {
+                Some(mut names) => dst_names.append(&mut names),
+                None => dst_names.push(cgu_src.name()),
+            }
+        }
     }
 
     // Having multiple CGUs can drastically speed up compilation. But for
@@ -392,8 +396,6 @@ fn merge_codegen_units<'tcx>(
         // unaffected. Recalculate size estimates afterwards.
         second_smallest.items_mut().append(smallest.items_mut());
         second_smallest.compute_size_estimate();
-
-        // Don't update `cgu_contents`, that's only for incremental builds.
     }
 
     // Rename the newly merged CGUs.
@@ -403,24 +405,19 @@ fn merge_codegen_units<'tcx>(
         // For CGUs that contain the code of multiple modules because of the
         // merging done above, we use a concatenation of the names of all
         // contained CGUs.
-        let new_cgu_names = UnordMap::from(
-            cgu_contents
-                .items()
-                // This `filter` makes sure we only update the name of CGUs that
-                // were actually modified by merging.
-                .filter(|(_, cgu_contents)| cgu_contents.len() > 1)
-                .map(|(current_cgu_name, cgu_contents)| {
-                    let mut cgu_contents: Vec<&str> =
-                        cgu_contents.iter().map(|s| s.as_str()).collect();
+        let new_cgu_names = UnordMap::from(cgu_contents.items().map(
+            |(current_cgu_name, cgu_contents)| {
+                let mut cgu_contents: Vec<&str> =
+                    cgu_contents.iter().map(|s| s.as_str()).collect();
 
-                    // Sort the names, so things are deterministic and easy to
-                    // predict. We are sorting primitive `&str`s here so we can
-                    // use unstable sort.
-                    cgu_contents.sort_unstable();
+                // Sort the names, so things are deterministic and easy to
+                // predict. We are sorting primitive `&str`s here so we can
+                // use unstable sort.
+                cgu_contents.sort_unstable();
 
-                    (*current_cgu_name, cgu_contents.join("--"))
-                }),
-        );
+                (*current_cgu_name, cgu_contents.join("--"))
+            },
+        ));
 
         for cgu in codegen_units.iter_mut() {
             if let Some(new_cgu_name) = new_cgu_names.get(&cgu.name()) {
