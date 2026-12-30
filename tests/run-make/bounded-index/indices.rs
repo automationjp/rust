@@ -12,6 +12,18 @@ pub fn quotient(xs: &[u8], i: usize) -> u8 {
     if i < 40 && xs.len() >= 10 { xs[i / 4] } else { 0 }
 }
 
+pub fn shifted(xs: &[u8], i: usize) -> u8 {
+    if i < 40 && xs.len() >= 10 { xs[i >> 2u8] } else { 0 }
+}
+
+pub fn shift_edge(xs: &[u8], i: usize) -> u8 {
+    if i <= 40 && xs.len() >= 10 { xs[i >> 2u8] } else { 0 }
+}
+
+pub fn variable_shift(xs: &[u8], i: usize, n: u8) -> u8 {
+    if i < 40 && xs.len() >= 10 { xs[i >> n] } else { 0 }
+}
+
 pub fn before_guard(xs: &[u8], i: usize) -> u8 {
     let index = i % 10;
     if xs.len() >= 10 { xs[index] } else { 0 }
@@ -38,6 +50,12 @@ fn main() {
         Some("wide") => {
             black_box(wide(black_box(&data[..10]), 40));
         }
+        Some("shift_edge") => {
+            black_box(shift_edge(black_box(&data[..10]), 40));
+        }
+        Some("variable_shift") => {
+            black_box(variable_shift(black_box(&data[..10]), 20, black_box(1)));
+        }
         Some("zero") => {
             black_box(divisor(black_box(&data), 1, black_box(0)));
         }
@@ -56,6 +74,9 @@ fn main() {
                     assert_eq!(masked(slice, i), expected);
                     let expected = if i < 40 && len >= 10 { 1 + (i >> 2) as u8 } else { 0 };
                     assert_eq!(quotient(slice, i), expected);
+                    let expected = if i < 40 && len >= 10 { 1 + (i / 4) as u8 } else { 0 };
+                    assert_eq!(shifted(slice, i), expected);
+                    assert_eq!(variable_shift(slice, i, 2), expected);
                 }
             }
         }
