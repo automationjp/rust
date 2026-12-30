@@ -166,9 +166,11 @@ pub(super) fn guarded_cast_limit<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> 
         return None;
     }
     let arg = body.args_iter().next()?;
-    if !matches!(body.local_decls[arg].ty.kind(), ty::Uint(_))
-        || !matches!(body.return_ty().kind(), ty::Uint(_))
-    {
+    let ty::Uint(src) = body.local_decls[arg].ty.kind() else { return None };
+    let ty::Uint(dst) = body.return_ty().kind() else { return None };
+    let pointer_bits = tcx.data_layout.pointer_size().bits();
+    let dst_bits = dst.bit_width().unwrap_or(pointer_bits);
+    if src.bit_width().unwrap_or(pointer_bits) <= dst_bits {
         return None;
     }
     let entry = &body[START_BLOCK];
@@ -196,7 +198,9 @@ pub(super) fn guarded_cast_limit<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> 
     if !tcx.is_lang_item(func.const_fn_def()?.0, LangItem::Panic) {
         return None;
     }
-    unsigned_bits(&operands.1)
+    // An unrelated bound on a lossy cast need not make the panic path cold.
+    let limit = unsigned_bits(&operands.1)?;
+    (limit == u128::MAX >> (128 - dst_bits)).then_some(limit)
 }
 
 fn unsigned_bits(operand: &Operand<'_>) -> Option<u128> {
@@ -230,12 +234,18 @@ pub(super) fn bounded_argument<'tcx>(
     if let Some(value) = unsigned_bits(arg) {
         return value <= limit;
     }
-    let Some((place, Rvalue::BinaryOp(BinOp::BitAnd, operands))) = last_assignment(block) else {
+    let Some((place, Rvalue::BinaryOp(op, operands))) = last_assignment(block) else {
         return false;
     };
-    place.as_local().is_some()
-        && arg.place() == Some(*place)
-        && unsigned_bits(&operands.1).is_some_and(|mask| mask <= limit)
+    if place.as_local().is_none() || arg.place() != Some(*place) {
+        return false;
+    }
+    let upper = match op {
+        BinOp::BitAnd => unsigned_bits(&operands.1).or_else(|| unsigned_bits(&operands.0)),
+        BinOp::Rem => unsigned_bits(&operands.1).and_then(|n| n.checked_sub(1)),
+        _ => None,
+    };
+    upper.is_some_and(|n| n <= limit)
 }
 
 // The threshold that CostChecker computes is balancing the desire to make more things

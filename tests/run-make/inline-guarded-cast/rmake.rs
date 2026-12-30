@@ -15,8 +15,13 @@ fn main() {
     let body = |name: &str| {
         mir.split_once(&format!("fn {name}(")).unwrap().1.split_once("\n}").unwrap().0
     };
-    assert!(body("masked").contains("as u8 (IntToInt)"), "{mir}");
-    assert!(body("unknown").contains("narrow("), "{mir}");
-    assert!(body("wider").contains("narrow("), "{mir}");
+    for name in ["swapped", "remainder", "masked"] {
+        assert!(body(name).contains("as u8 (IntToInt)"), "{name}\n{mir}");
+    }
+    for name in ["unknown", "wider", "wider_remainder", "or_mask"] {
+        assert!(body(name).contains("narrow("), "{name}\n{mir}");
+    }
+    assert!(body("lossy").contains("truncate("), "{mir}");
+    assert!(body("widening").contains("widen("), "{mir}");
     assert!(body("forbidden").contains("keep("), "{mir}");
 }
