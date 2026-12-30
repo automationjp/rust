@@ -211,6 +211,32 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         test_ranges(op, range, WrappingRange { start: bits, end: bits })
     }
 
+    // A branch bounding the length and an operation bounding the index can
+    // jointly prove a bounds check, even when neither operand is constant.
+    fn bounded_index(
+        &self,
+        rhs: &Rvalue<'tcx>,
+        location: Location,
+    ) -> Option<(Place<'tcx>, WrappingRange, bool)> {
+        let Rvalue::BinaryOp(op @ (BinOp::Rem | BinOp::Div | BinOp::BitAnd), args) = rhs else {
+            return None;
+        };
+        let (input, constant) = match args.as_ref() {
+            (Operand::Copy(p), Operand::Constant(c)) => (*p, c.const_),
+            (Operand::Constant(c), Operand::Copy(p)) if *op == BinOp::BitAnd => (*p, c.const_),
+            _ => return None,
+        };
+        let ty = self.local_decls[input.as_local()?].ty;
+        if !matches!(ty.kind(), ty::Uint(_)) || constant.ty() != ty || !self.is_ssa(input) {
+            return None;
+        }
+        let n = constant.try_to_scalar_int()?;
+        let size = n.size();
+        let prior = self.get_range(&input, location).unwrap_or_else(|| WrappingRange::full(size));
+        let (result, unchanged) = index_range(*op, n.to_bits(size), prior)?;
+        Some((input, result, unchanged))
+    }
+
     /// Get the known range at the location.
     fn get_range(&self, place: &Place<'tcx>, location: Location) -> Option<WrappingRange> {
         let Some(ranges) = self.ranges.get(place) else {
@@ -267,6 +293,25 @@ fn narrow_range(prior: Option<WrappingRange>, next: WrappingRange) -> Option<Wra
     (start <= end).then_some(WrappingRange { start, end })
 }
 
+fn index_range(op: BinOp, n: u128, input: WrappingRange) -> Option<(WrappingRange, bool)> {
+    let WrappingRange { start, end } = input;
+    if start > end {
+        return None;
+    }
+    match op {
+        BinOp::Rem if end < n => Some((input, true)),
+        BinOp::Rem => Some((WrappingRange { start: 0, end: n.checked_sub(1)? }, false)),
+        BinOp::Div if n != 0 => {
+            Some((WrappingRange { start: start / n, end: end / n }, n == 1))
+        }
+        BinOp::BitAnd if n.trailing_ones() >= u128::BITS - end.leading_zeros() => {
+            Some((input, true))
+        }
+        BinOp::BitAnd => Some((WrappingRange { start: 0, end: n.min(end) }, false)),
+        _ => None,
+    }
+}
+
 fn test_ranges(op: BinOp, a: WrappingRange, b: WrappingRange) -> Option<bool> {
     if a.start > a.end || b.start > b.end {
         return None;
@@ -297,6 +342,19 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
     }
 
     fn visit_statement(&mut self, statement: &mut Statement<'tcx>, location: Location) {
+        if let Some((dest, rhs)) = statement.kind.as_assign_mut()
+            && let Some((input, range, unchanged)) = self.bounded_index(rhs, location)
+        {
+            if unchanged {
+                *rhs = Rvalue::Use(Operand::Copy(input), WithRetag::Yes);
+            }
+            if let Some(local) = dest.as_local()
+                && self.is_ssa(*dest)
+                && self.ssa.num_direct_uses(local) != 0
+            {
+                self.insert_range(*dest, location.successor_within_block(), range);
+            }
+        }
         if !self.ranges.is_empty() {
             // Check the relation before operand rewriting loses the SSA local.
             if let Some((_, rhs)) = statement.kind.as_assign_mut()
