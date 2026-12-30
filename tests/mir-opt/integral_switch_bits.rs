@@ -29,3 +29,32 @@ pub fn inverted(x: i32) -> u8 {
 pub fn dynamic(x: usize, y: usize) -> u8 {
     if x != y { 21 } else { 34 }
 }
+
+// CHECK-LABEL: fn flags(
+// CHECK: switchInt(move _2) -> [0: bb2, otherwise: bb1];
+pub fn flags(x: bool) -> u8 {
+    if x { 7 } else { 9 }
+}
+
+// CHECK-LABEL: fn wide_switch(
+// CHECK: switchInt(copy _1) -> [0: bb3, 1: bb2, otherwise: bb1];
+pub fn wide_switch(x: u8) -> u8 {
+    match x {
+        0 => 7,
+        1 => 8,
+        _ => 9,
+    }
+}
+
+// CHECK-LABEL: fn two(
+// CHECK: switchInt(copy _4) -> [2: bb1, otherwise: bb2];
+// CHECK: switchInt(copy _6) -> [3: bb4, otherwise: bb3];
+pub fn two(x: u8, y: u8) -> u8 {
+    if x == 2 {
+        7
+    } else if y != 3 {
+        9
+    } else {
+        21
+    }
+}

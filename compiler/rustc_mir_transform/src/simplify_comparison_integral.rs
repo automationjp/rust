@@ -30,10 +30,8 @@ impl<'tcx> crate::MirPass<'tcx> for SimplifyComparisonIntegral {
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         trace!("Running SimplifyComparisonIntegral on {:?}", body.source);
 
-        let typing_env = body.typing_env(tcx);
-        let ssa = SsaLocals::new(tcx, body, typing_env);
         let helper = OptimizationFinder { body };
-        let opts = helper.find_optimizations(&ssa);
+        let opts = helper.find_optimizations(tcx);
         if opts.is_empty() {
             return;
         }
@@ -75,7 +73,10 @@ struct OptimizationFinder<'a, 'tcx> {
 }
 
 impl<'tcx> OptimizationFinder<'_, 'tcx> {
-    fn find_optimizations(&self, ssa: &SsaLocals) -> Vec<OptimizationInfo<'tcx>> {
+    fn find_optimizations(&self, tcx: TyCtxt<'tcx>) -> Vec<OptimizationInfo<'tcx>> {
+        // Most bodies have no eligible comparison. Build the whole-body SSA
+        // information at most once, after the local checks succeed.
+        let mut ssa = None;
         self.body
             .basic_blocks
             .iter_enumerated()
@@ -83,9 +84,12 @@ impl<'tcx> OptimizationFinder<'_, 'tcx> {
                 // find switch
                 let (discr, targets) = bb.terminator.kind.as_switch()?;
                 let (case, first, fallback) = targets.as_static_if()?;
+                // Both boolean outcomes would otherwise select the fallback.
+                if case > 1 {
+                    return None;
+                }
                 let place_switched_on = discr.place()?;
-                // Make sure that the place is not modified.
-                if !ssa.is_ssa(place_switched_on.local) || !place_switched_on.is_stable_offset() {
+                if !place_switched_on.is_stable_offset() {
                     return None;
                 }
 
@@ -103,7 +107,7 @@ impl<'tcx> OptimizationFinder<'_, 'tcx> {
                         return None;
                     }
                     let (op, value, to_switch_on) =
-                        find_branch_value_info(*op, &operands.0, &operands.1, ssa)?;
+                        find_branch_value_info(*op, &operands.0, &operands.1)?;
 
                     // Both storage markers invalidate the value before its new use.
                     if bb.statements[stmt_idx + 1..].iter().any(|stmt| {
@@ -113,6 +117,13 @@ impl<'tcx> OptimizationFinder<'_, 'tcx> {
                                 if local == to_switch_on.local
                         )
                     }) {
+                        return None;
+                    }
+
+                    let ssa = ssa.get_or_insert_with(|| {
+                        SsaLocals::new(tcx, self.body, self.body.typing_env(tcx))
+                    });
+                    if !ssa.is_ssa(place_switched_on.local) || !ssa.is_ssa(to_switch_on.local) {
                         return None;
                     }
 
@@ -162,7 +173,6 @@ fn find_branch_value_info<'tcx>(
     op: BinOp,
     left: &Operand<'tcx>,
     right: &Operand<'tcx>,
-    ssa: &SsaLocals,
 ) -> Option<(BinOp, u128, Place<'tcx>)> {
     // check that either left or right is a constant.
     // if any are, we can use the other to switch on, and the constant as a value in a switch
@@ -170,8 +180,7 @@ fn find_branch_value_info<'tcx>(
     match (left, right) {
         (Constant(branch_value), Copy(to_switch_on) | Move(to_switch_on))
         | (Copy(to_switch_on) | Move(to_switch_on), Constant(branch_value)) => {
-            // Make sure that the place is not modified.
-            if !ssa.is_ssa(to_switch_on.local) || !to_switch_on.is_stable_offset() {
+            if !to_switch_on.is_stable_offset() {
                 return None;
             }
             let branch_value_ty = branch_value.const_.ty();
