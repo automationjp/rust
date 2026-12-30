@@ -1,11 +1,7 @@
-use std::iter;
-
-use rustc_middle::mir::interpret::Scalar;
 use rustc_middle::mir::{
     BasicBlock, BinOp, Body, Operand, Place, Rvalue, StatementKind, SwitchTargets, TerminatorKind,
 };
-use rustc_middle::ty::{self, Ty, TyCtxt};
-use rustc_span::bug;
+use rustc_middle::ty::{self, TyCtxt};
 use tracing::trace;
 
 use crate::PassPolicy;
@@ -38,40 +34,13 @@ impl<'tcx> crate::MirPass<'tcx> for SimplifyComparisonIntegral {
         let ssa = SsaLocals::new(tcx, body, typing_env);
         let helper = OptimizationFinder { body };
         let opts = helper.find_optimizations(&ssa);
+        if opts.is_empty() {
+            return;
+        }
+        let bbs = body.basic_blocks_mut();
         for opt in opts {
             trace!("SUCCESS: Applying {:?}", opt);
-            // replace terminator with a switchInt that switches on the integer directly
-            let bbs = &mut body.basic_blocks_mut();
             let bb = &mut bbs[opt.bb_idx];
-            let new_value = match opt.branch_value_scalar {
-                Scalar::Int(int) => {
-                    let layout = tcx
-                        .layout_of(typing_env.as_query_input(opt.branch_value_ty))
-                        .expect("if we have an evaluated constant we must know the layout");
-                    int.to_bits(layout.size)
-                }
-                Scalar::Ptr(..) => continue,
-            };
-            const FALSE: u128 = 0;
-
-            let mut new_targets = opt.targets;
-            let first_value = new_targets.iter().next().unwrap().0;
-            let first_is_false_target = first_value == FALSE;
-            match opt.op {
-                BinOp::Eq => {
-                    // if the assignment was Eq we want the true case to be first
-                    if first_is_false_target {
-                        new_targets.all_targets_mut().swap(0, 1);
-                    }
-                }
-                BinOp::Ne => {
-                    // if the assignment was Ne we want the false case to be first
-                    if !first_is_false_target {
-                        new_targets.all_targets_mut().swap(0, 1);
-                    }
-                }
-                _ => unreachable!(),
-            }
 
             // if the integer being compared to a const integral is being moved into the
             // comparison, e.g `_2 = Eq(move _3, const 'x');`
@@ -93,13 +62,7 @@ impl<'tcx> crate::MirPass<'tcx> for SimplifyComparisonIntegral {
                 _ => (),
             }
 
-            let [bb_cond, bb_otherwise] = match new_targets.all_targets() {
-                [a, b] => [*a, *b],
-                e => bug!("expected 2 switch targets, got: {:?}", e),
-            };
-
-            let targets = SwitchTargets::new(iter::once((new_value, bb_cond)), bb_otherwise);
-
+            let targets = SwitchTargets::static_if(opt.value, opt.on_match, opt.otherwise);
             let terminator = &mut bb.terminator;
             terminator.kind =
                 TerminatorKind::SwitchInt { discr: Operand::Copy(opt.to_switch_on), targets };
@@ -119,6 +82,7 @@ impl<'tcx> OptimizationFinder<'_, 'tcx> {
             .filter_map(|(bb_idx, bb)| {
                 // find switch
                 let (discr, targets) = bb.terminator.kind.as_switch()?;
+                let (case, first, fallback) = targets.as_static_if()?;
                 let place_switched_on = discr.place()?;
                 // Make sure that the place is not modified.
                 if !ssa.is_ssa(place_switched_on.local) || !place_switched_on.is_stable_offset() {
@@ -127,48 +91,45 @@ impl<'tcx> OptimizationFinder<'_, 'tcx> {
 
                 // find the statement that assigns the place being switched on
                 bb.statements.iter().enumerate().rev().find_map(|(stmt_idx, stmt)| {
-                    match &stmt.kind {
-                        rustc_middle::mir::StatementKind::Assign((lhs, rhs))
-                            if *lhs == place_switched_on =>
-                        {
-                            match rhs {
-                                Rvalue::BinaryOp(
-                                    op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le
-                                    | BinOp::Gt | BinOp::Ge),
-                                    (left, right),
-                                ) => {
-                                    let (op, branch_value_scalar, branch_value_ty, to_switch_on) =
-                                        find_branch_value_info(*op, left, right, ssa)?;
-
-                                    // The transformation adds a use of `to_switch_on` at the
-                                    // terminator. Both storage markers make the local uninitialized,
-                                    // so either invalidates the value used by the comparison.
-                                    if bb.statements[stmt_idx + 1..].iter().any(|stmt| {
-                                        matches!(
-                                            stmt.kind,
-                                            StatementKind::StorageLive(local)
-                                                | StatementKind::StorageDead(local)
-                                                if local == to_switch_on.local
-                                        )
-                                    }) {
-                                        return None;
-                                    }
-
-                                    Some(OptimizationInfo {
-                                        bin_op_stmt_idx: stmt_idx,
-                                        bb_idx,
-                                        to_switch_on,
-                                        branch_value_scalar,
-                                        branch_value_ty,
-                                        op,
-                                        targets: targets.clone(),
-                                    })
-                                }
-                                _ => None,
-                            }
-                        }
-                        _ => None,
+                    let (lhs, Rvalue::BinaryOp(op, operands)) = stmt.kind.as_assign()? else {
+                        return None;
+                    };
+                    if *lhs != place_switched_on
+                        || !matches!(
+                            op,
+                            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                        )
+                    {
+                        return None;
                     }
+                    let (op, value, to_switch_on) =
+                        find_branch_value_info(*op, &operands.0, &operands.1, ssa)?;
+
+                    // Both storage markers invalidate the value before its new use.
+                    if bb.statements[stmt_idx + 1..].iter().any(|stmt| {
+                        matches!(
+                            stmt.kind,
+                            StatementKind::StorageLive(local) | StatementKind::StorageDead(local)
+                                if local == to_switch_on.local
+                        )
+                    }) {
+                        return None;
+                    }
+
+                    // Equality takes the true edge on a match, inequality the false edge.
+                    let (on_match, otherwise) = if case == u128::from(op == BinOp::Eq) {
+                        (first, fallback)
+                    } else {
+                        (fallback, first)
+                    };
+                    Some(OptimizationInfo {
+                        bin_op_stmt_idx: stmt_idx,
+                        bb_idx,
+                        to_switch_on,
+                        value,
+                        on_match,
+                        otherwise,
+                    })
                 })
             })
             .collect()
@@ -202,7 +163,7 @@ fn find_branch_value_info<'tcx>(
     left: &Operand<'tcx>,
     right: &Operand<'tcx>,
     ssa: &SsaLocals,
-) -> Option<(BinOp, Scalar, Ty<'tcx>, Place<'tcx>)> {
+) -> Option<(BinOp, u128, Place<'tcx>)> {
     // check that either left or right is a constant.
     // if any are, we can use the other to switch on, and the constant as a value in a switch
     use Operand::*;
@@ -219,22 +180,19 @@ fn find_branch_value_info<'tcx>(
             if !branch_value_ty.is_integral() && !branch_value_ty.is_char() {
                 return None;
             };
-            let branch_value_scalar = branch_value.const_.try_to_scalar()?;
+            // ScalarInt already carries the target width, including for isize/usize.
+            let value = branch_value.const_.try_to_scalar_int()?;
+            let size = value.size();
+            let bits = value.to_bits(size);
             if matches!(op, BinOp::Eq | BinOp::Ne) {
-                return Some((op, branch_value_scalar, branch_value_ty, *to_switch_on));
+                return Some((op, bits, *to_switch_on));
             }
             if !matches!(branch_value_ty.kind(), ty::Uint(_)) {
                 return None;
             }
-            let Scalar::Int(value) = branch_value_scalar else { return None };
-            let size = value.size();
-            let (op, bits) = unsigned_endpoint(
-                op,
-                matches!(left, Constant(_)),
-                value.to_bits(size),
-                size.unsigned_int_max(),
-            )?;
-            Some((op, Scalar::from_uint(bits, size), branch_value_ty, *to_switch_on))
+            let (op, bits) =
+                unsigned_endpoint(op, matches!(left, Constant(_)), bits, size.unsigned_int_max())?;
+            Some((op, bits, *to_switch_on))
         }
         _ => None,
     }
@@ -248,12 +206,7 @@ struct OptimizationInfo<'tcx> {
     bin_op_stmt_idx: usize,
     /// Place that needs to be switched on. This place is of type integral
     to_switch_on: Place<'tcx>,
-    /// Constant to use in switch target value
-    branch_value_scalar: Scalar,
-    /// Type of the constant value
-    branch_value_ty: Ty<'tcx>,
-    /// Either Eq or Ne
-    op: BinOp,
-    /// Current targets used in the switch
-    targets: SwitchTargets,
+    value: u128,
+    on_match: BasicBlock,
+    otherwise: BasicBlock,
 }
