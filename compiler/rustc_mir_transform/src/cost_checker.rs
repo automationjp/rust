@@ -10,6 +10,15 @@ const RESUME_PENALTY: usize = 45;
 const LARGE_SWITCH_PENALTY: usize = 20;
 const CONST_SWITCH_BONUS: usize = 10;
 
+// Defer the extra pass over all terminators until the bonus can change
+// the decision. Subtract only after the threshold check to avoid overflow.
+fn within_threshold(cost: usize, threshold: usize, single_call: impl FnOnce() -> bool) -> bool {
+    cost <= threshold || (cost - threshold <= CALL_PENALTY && single_call())
+}
+
+#[cfg(test)]
+mod tests;
+
 /// Verify that the callee body is compatible with the caller.
 #[derive(Clone)]
 pub(super) struct CostChecker<'b, 'tcx> {
@@ -40,19 +49,14 @@ impl<'b, 'tcx> CostChecker<'b, 'tcx> {
         }
     }
 
-    /// Add function-level costs not well-represented by the block-level costs.
-    ///
-    /// Needed because the `CostChecker` is used sometimes for just blocks,
-    /// and even the full `Inline` doesn't call `visit_body`, so there's nowhere
-    /// to put this logic in the visitor.
-    pub(super) fn add_function_level_costs(&mut self) {
-        // The second call rules out the single-call bonus, regardless of the
-        // remaining blocks.
-        let mut calls =
-            self.callee_body.basic_blocks.iter().filter(|bbd| is_call_like(&bbd.terminator));
-        if calls.next().is_some() && calls.next().is_none() {
-            self.bonus += CALL_PENALTY;
-        }
+    /// Only the inliner applies the single-call bonus. Check the whole
+    /// callee, including any cleanup blocks omitted by the inline traversal.
+    pub(super) fn fits_inline_threshold(&self, threshold: usize) -> bool {
+        within_threshold(self.cost(), threshold, || {
+            let mut calls =
+                self.callee_body.basic_blocks.iter().filter(|bbd| is_call_like(&bbd.terminator));
+            calls.next().is_some() && calls.next().is_none()
+        })
     }
 
     // Reuse the instantiated drop decision for CFG traversal. A cleanup

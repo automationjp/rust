@@ -420,8 +420,6 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
         let mut checker =
             CostChecker::new(tcx, self.typing_env(), Some(callsite.callee), callee_body);
 
-        checker.add_function_level_costs();
-
         // Traverse the MIR manually so we can account for the effects of inlining on the CFG.
         let mut work_list: SmallVec<[BasicBlock; 4]> = smallvec![START_BLOCK];
         let mut visited = VisitedBlocks::new(callee_body.basic_blocks.len());
@@ -462,12 +460,11 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
         // That attribute is often applied to very large functions that exceed LLVM's (very
         // generous) inlining threshold. Such functions are very poor MIR inlining candidates.
         // Always inlining #[inline(always)] functions in MIR, on net, slows down the compiler.
-        let cost = checker.cost();
-        if cost <= threshold {
-            debug!("INLINING {:?} [cost={} <= threshold={}]", callsite, cost, threshold);
+        if checker.fits_inline_threshold(threshold) {
+            debug!("INLINING {callsite:?} [block cost={}, threshold={threshold}]", checker.cost());
             Ok(())
         } else {
-            debug!("NOT inlining {:?} [cost={} > threshold={}]", callsite, cost, threshold);
+            debug!("NOT inlining {callsite:?} [block cost={}, threshold={threshold}]", checker.cost());
             Err("cost above threshold")
         }
     }
