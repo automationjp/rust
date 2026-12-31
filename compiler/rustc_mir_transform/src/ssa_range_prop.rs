@@ -20,7 +20,7 @@ use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 use rustc_span::DUMMY_SP;
 
 use crate::PassPolicy;
-use crate::ssa::SsaLocals;
+use crate::ssa::SsaUses;
 
 pub(super) struct SsaRangePropagation;
 
@@ -49,7 +49,7 @@ impl<'tcx> crate::MirPass<'tcx> for SsaRangePropagation {
             return;
         }
         let typing_env = body.typing_env(tcx);
-        let ssa = SsaLocals::new(tcx, body, typing_env);
+        let ssa = SsaUses::new(tcx, body, typing_env);
         let cfg_cache = body.basic_blocks.cfg_cache();
         let dominators = cfg_cache.dominators(&body.basic_blocks);
         let predecessors = cfg_cache.predecessors(&body.basic_blocks);
@@ -67,7 +67,7 @@ impl<'tcx> crate::MirPass<'tcx> for SsaRangePropagation {
 struct RangeSet<'tcx, 'body, 'a> {
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
-    ssa: &'a SsaLocals,
+    ssa: &'a SsaUses,
     local_decls: &'body LocalDecls<'tcx>,
     dominators: &'a Dominators<BasicBlock>,
     /// Known ranges at each locations.
@@ -79,7 +79,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
     fn new(
         tcx: TyCtxt<'tcx>,
         typing_env: TypingEnv<'tcx>,
-        ssa: &'a SsaLocals,
+        ssa: &'a SsaUses,
         local_decls: &'body LocalDecls<'tcx>,
         dominators: &'a Dominators<BasicBlock>,
         predecessors: &'a Predecessors,
@@ -338,6 +338,13 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         None
     }
 
+    // A range learned from the only use of a scalar cannot be consumed.
+    // Projected places are conservative: their local can have indirect uses.
+    fn can_reuse(&self, place: Place<'tcx>) -> bool {
+        self.is_ssa(place)
+            && place.as_local().is_none_or(|local| self.ssa.num_direct_uses(local) > 1)
+    }
+
     fn is_ssa(&self, place: Place<'tcx>) -> bool {
         self.ssa.is_ssa(place.local) && place.is_stable_offset()
     }
@@ -494,7 +501,7 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
         match &statement.kind {
             StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(operand))
                 if let Some(place) = operand.place()
-                    && self.is_ssa(place) =>
+                    && self.can_reuse(place) =>
             {
                 let successor = location.successor_within_block();
                 let range = WrappingRange { start: 1, end: 1 };
@@ -511,7 +518,7 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
         match &terminator.kind {
             TerminatorKind::Assert { cond, expected, target, msg, .. }
                 if let Some(place) = cond.place()
-                    && self.is_ssa(place) =>
+                    && self.can_reuse(place) =>
             {
                 let successor = target.start_location();
                 if location.strictly_dominates(successor, &self.dominators)
@@ -526,7 +533,7 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
             }
             TerminatorKind::SwitchInt { discr, targets }
                 if let Some(place) = discr.place()
-                    && self.is_ssa(place)
+                    && self.can_reuse(place)
                     // Reduce the potential compile-time overhead.
                     && targets.all_targets().len() < 16 =>
             {
@@ -543,7 +550,7 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
                             || target == location.block
                             || !matches!(ty.kind(), ty::Uint(_))
                             || !matches!(discr, Operand::Copy(_))
-                            || !place.as_local().is_some_and(|l| self.ssa.num_direct_uses(l) >= 2)
+                            || place.as_local().is_none()
                         {
                             continue;
                         }

@@ -33,12 +33,38 @@ pub(super) struct SsaLocals {
     borrowed_locals: DenseBitSet<Local>,
 }
 
-impl SsaLocals {
+/// SSA status and direct use counts before copy-class elision. Range
+/// propagation rewrites operands in copy assignments too, so they count.
+pub(super) struct SsaUses {
+    assignments: IndexVec<Local, Set1<DefLocation>>,
+    direct_uses: IndexVec<Local, u32>,
+}
+
+impl SsaUses {
     pub(super) fn new<'tcx>(
         tcx: TyCtxt<'tcx>,
         body: &Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
-    ) -> SsaLocals {
+    ) -> Self {
+        let visitor = SsaVisitor::collect(tcx, body, typing_env);
+        Self { assignments: visitor.assignments, direct_uses: visitor.direct_uses }
+    }
+
+    pub(super) fn is_ssa(&self, local: Local) -> bool {
+        matches!(self.assignments[local], Set1::One(_))
+    }
+
+    pub(super) fn num_direct_uses(&self, local: Local) -> u32 {
+        self.direct_uses[local]
+    }
+}
+
+impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
+    fn collect(
+        tcx: TyCtxt<'tcx>,
+        body: &'a Body<'tcx>,
+        typing_env: ty::TypingEnv<'tcx>,
+    ) -> Self {
         let assignment_order = Vec::with_capacity(body.local_decls.len());
 
         let assignments = IndexVec::from_elem(Set1::Empty, &body.local_decls);
@@ -83,6 +109,17 @@ impl SsaLocals {
         debug!(?visitor.assignments);
         debug!(?visitor.direct_uses);
 
+        visitor
+    }
+}
+
+impl SsaLocals {
+    pub(super) fn new<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        body: &Body<'tcx>,
+        typing_env: ty::TypingEnv<'tcx>,
+    ) -> SsaLocals {
+        let mut visitor = SsaVisitor::collect(tcx, body, typing_env);
         visitor
             .assignment_order
             .retain(|&local| matches!(visitor.assignments[local], Set1::One(_)));
