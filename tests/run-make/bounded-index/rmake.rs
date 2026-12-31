@@ -23,6 +23,9 @@ fn main() {
         "quotient_edge",
         "quotient_cross",
         "multiple_quotients",
+        "word_edge",
+        "truncating_byte",
+        "truncating_top",
     ];
     for case in checked.iter().copied().chain(["dynamic"]) {
         run_fail_with_args("indices", &[case]).assert_stderr_contains("index out of bounds");
@@ -51,6 +54,9 @@ fn main() {
         "within_quotient",
         "quotient_offset",
         "last_quotient",
+        "word_index",
+        "narrowed_byte",
+        "narrowed_top",
     ] {
         assert!(!body(name).contains("index out of bounds"), "{name}\n{mir}");
     }

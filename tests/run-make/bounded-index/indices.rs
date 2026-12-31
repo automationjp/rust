@@ -132,6 +132,40 @@ pub fn multiple_quotients(xs: &[u8], i: usize) -> u8 {
     if i >= 10 && i < 28 && xs.len() >= 8 { xs[i % 10] } else { 0 }
 }
 
+pub fn word_index(xs: &[u8], i: u64) -> u8 {
+    if i < 10 && xs.len() >= 10 { xs[i as usize] } else { 0 }
+}
+
+pub fn narrowed_byte(xs: &[u8], i: u16) -> u8 {
+    if i < 10 && xs.len() >= 10 { xs[i as u8 as usize] } else { 0 }
+}
+
+pub fn narrowed_top(xs: &[u8], i: u128) -> u8 {
+    let base = usize::MAX - 5;
+    if i >= base as u128 && i <= usize::MAX as u128 && xs.len() >= 6 {
+        xs[i as usize - base]
+    } else {
+        0
+    }
+}
+
+pub fn word_edge(xs: &[u8], i: u64) -> u8 {
+    if i <= 10 && xs.len() >= 10 { xs[i as usize] } else { 0 }
+}
+
+pub fn truncating_byte(xs: &[u8], i: u16) -> u8 {
+    if i <= 256 && xs.len() >= 10 { xs[i as u8 as usize] } else { 0 }
+}
+
+pub fn truncating_top(xs: &[u8], i: u128) -> u8 {
+    let base = usize::MAX - 5;
+    if i >= base as u128 && i <= usize::MAX as u128 + 1 && xs.len() >= 6 {
+        xs[(i as usize).wrapping_sub(base)]
+    } else {
+        0
+    }
+}
+
 pub fn before_guard(xs: &[u8], i: usize) -> u8 {
     let index = i % 10;
     if xs.len() >= 10 { xs[index] } else { 0 }
@@ -210,6 +244,15 @@ fn main() {
         Some("multiple_quotients") => {
             black_box(multiple_quotients(black_box(&data[..8]), 19));
         }
+        Some("word_edge") => {
+            black_box(word_edge(black_box(&data[..10]), 10));
+        }
+        Some("truncating_byte") => {
+            black_box(truncating_byte(black_box(&data[..10]), 10));
+        }
+        Some("truncating_top") => {
+            black_box(truncating_top(black_box(&data[..6]), usize::MAX as u128 + 1));
+        }
         Some("zero") => {
             black_box(divisor(black_box(&data), 1, black_box(0)));
         }
@@ -233,7 +276,9 @@ fn main() {
                 for delta in 0..=6 {
                     let expected = if len >= 6 && delta <= 5 { 6 - delta as u8 } else { 0 };
                     assert_eq!(last_quotient(slice, usize::MAX - delta), expected);
+                    assert_eq!(narrowed_top(slice, (usize::MAX - delta) as u128), expected);
                 }
+                assert_eq!(narrowed_top(slice, usize::MAX as u128 + 1), 0);
                 for i in (0..=255).chain([usize::MAX]) {
                     let expected = if len >= 10 { 1 + (i % 10) as u8 } else { 0 };
                     assert_eq!(remainder(slice, i), expected);
@@ -263,6 +308,9 @@ fn main() {
                     assert_eq!(within_quotient(slice, i), expected);
                     let expected = if len >= 6 && (23..29).contains(&i) { i as u8 - 22 } else { 0 };
                     assert_eq!(quotient_offset(slice, i), expected);
+                    let expected = if len >= 10 && i < 10 { i as u8 + 1 } else { 0 };
+                    assert_eq!(word_index(slice, i as u64), expected);
+                    assert_eq!(narrowed_byte(slice, i as u16), expected);
                 }
             }
         }

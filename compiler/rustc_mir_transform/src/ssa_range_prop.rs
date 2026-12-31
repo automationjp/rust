@@ -223,17 +223,24 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             let from = self.local_decls[input.as_local()?].ty;
             let ty::Uint(src) = from.kind() else { return None };
             let ty::Uint(dst) = to.kind() else { return None };
-            let pointer_bits = self.tcx.data_layout.pointer_size().bits();
-            let width = src.bit_width().unwrap_or(pointer_bits);
-            if width >= dst.bit_width().unwrap_or(pointer_bits) || !self.is_ssa(input) {
+            if !self.is_ssa(input) {
                 return None;
             }
-            // Zero extension preserves both bounds. Keep the cast itself since
-            // the destination has a different type, even for a singleton range.
-            let range = self
-                .get_range(&input, location)
-                .unwrap_or_else(|| WrappingRange::full(rustc_abi::Size::from_bits(width)));
-            return (range.start <= range.end).then_some((input, range, false));
+            let pointer_bits = self.tcx.data_layout.pointer_size().bits();
+            let src_width = src.bit_width().unwrap_or(pointer_bits);
+            let dst_width = dst.bit_width().unwrap_or(pointer_bits);
+            let range = match self.get_range(&input, location) {
+                Some(range) => range,
+                // Only widening can give a useful bound without a prior range.
+                None if src_width < dst_width => {
+                    WrappingRange::full(rustc_abi::Size::from_bits(src_width))
+                }
+                None => return None,
+            };
+            // Keep the cast and propagate the bounds only if every value fits.
+            // Truncating just the endpoints could hide a wrap inside the range.
+            let max = rustc_abi::Size::from_bits(dst_width).unsigned_int_max();
+            return (range.start <= range.end && range.end <= max).then_some((input, range, false));
         }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };
         if matches!(op, BinOp::Add | BinOp::Sub) {
