@@ -47,31 +47,36 @@ pub fn set_bits(x: u8, y: u8) -> bool {
 }
 
 // CHECK-LABEL: fn different_limit(
-// CHECK: _0 = Lt(
+// CHECK: [[REM:_[0-9]+]] = Rem(copy _1, copy _2);
+// CHECK: _0 = Gt(copy _3, move [[REM]]);
 pub fn different_limit(x: u32, n: u32, m: u32) -> bool {
     x % n < m
 }
 
 // CHECK-LABEL: fn strict_mask(
-// CHECK: _0 = Lt(
+// CHECK: [[MASK:_[0-9]+]] = BitAnd(copy _1, copy _2);
+// CHECK: _0 = Gt(copy _1, move [[MASK]]);
 pub fn strict_mask(x: u16, y: u16) -> bool {
     (x & y) < x
 }
 
 // CHECK-LABEL: fn signed(
-// CHECK: _0 = Lt(
+// CHECK: [[SREM:_[0-9]+]] = Rem(copy _1, copy _2);
+// CHECK: _0 = Gt(copy _2, move [[SREM]]);
 pub fn signed(x: i32, n: i32) -> bool {
     x % n < n
 }
 
 // CHECK-LABEL: fn quotient_can_equal(
-// CHECK: _0 = Lt(
+// CHECK: [[QUOT:_[0-9]+]] = Div(copy _1, copy _2);
+// CHECK: _0 = Gt(copy _1, move [[QUOT]]);
 pub fn quotient_can_equal(x: u32, n: u32) -> bool {
     x / n < x
 }
 
 // CHECK-LABEL: fn wrong_shift(
-// CHECK: _0 = Le(
+// CHECK: [[SHIFT:_[0-9]+]] = Shl(copy _1, copy _2);
+// CHECK: _0 = Ge(copy _1, move [[SHIFT]]);
 pub fn wrong_shift(x: u64, n: u8) -> bool {
     x << n <= x
 }

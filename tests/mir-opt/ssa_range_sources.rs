@@ -11,16 +11,18 @@ pub unsafe fn assumed(x: bool) -> bool {
 }
 
 // CHECK-LABEL: fn division(
-// CHECK: assert(!copy _6,
-// CHECK: _0 = (move _3, const false);
+// CHECK: [[ZERO:_[0-9]+]] = Eq(copy _2, const 0_u32);
+// CHECK: assert(!copy [[ZERO]],
+// CHECK: [[QUOT:_[0-9]+]] = Div(copy _1, copy _2);
+// CHECK: _0 = (move [[QUOT]], const false);
 pub fn division(x: u32, y: u32) -> (u32, bool) {
     (x / y, y == 0)
 }
 
 // CHECK-LABEL: fn toggled(
-// CHECK: switchInt(copy _1)
-// CHECK: _0 = const true;
-// CHECK: _0 = const false;
+// CHECK: switchInt(copy _1) -> [0: [[FALSEBB:bb[0-9]+]], otherwise: [[TRUEBB:bb[0-9]+]]];
+// CHECK-DAG: [[FALSEBB]]: {{\{[[:space:]]+}}_0 = const false;
+// CHECK-DAG: [[TRUEBB]]: {{\{[[:space:]]+}}_0 = const true;
 pub fn toggled(x: bool) -> bool {
     if x { x } else { false }
 }
