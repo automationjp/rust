@@ -166,11 +166,12 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
             if checker.resumes != 0 || checker.landing_pads != 0 {
                 return false;
             }
-            // Once a call rules out a leaf, only a guarded cast can qualify.
-            // Stop as soon as its exact cost becomes unreachable.
+            // Non-leaves have separate, tighter budgets.
             if checker.calls != 0 {
+                if mir.basic_blocks.len() != 3 {
+                    return small_array_fold(tcx, mir, limit);
+                }
                 if checker.calls > 1
-                    || mir.basic_blocks.len() != 3
                     || !matches!(tcx.sess.opts.optimize, OptLevel::Aggressive)
                     || limit < GUARDED_CAST_COST
                     || statements > GUARDED_CAST_COST
@@ -185,6 +186,99 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     is_closure
         || checker.calls == 0
         || (statements == GUARDED_CAST_COST && guarded_cast_limit(tcx, mir).is_some())
+}
+
+// At -O3, allowing LLVM to see a short integer reduction can make a
+// downstream loop vectorizable. Restrict this non-leaf exception to targets
+// with masked vector arithmetic and a pair of small constant arrays.
+fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) -> bool {
+    if body.arg_count != 1
+        || !(4..=8).contains(&body.basic_blocks.len())
+        || !matches!(tcx.sess.opts.optimize, OptLevel::Aggressive)
+        || tcx.sess.opts.cg.no_vectorize_loops
+        || !tcx.sess.rust_target_features.contains(&sym::avx512f)
+        || !matches!(body.local_decls[body.args_iter().next().unwrap()].ty.kind(), ty::Uint(_))
+    {
+        return false;
+    }
+    let ty::Adt(result, args) = body.return_ty().kind() else { return false };
+    if !tcx.is_lang_item(result.did(), LangItem::Option)
+        || !matches!(args.type_at(0).kind(), ty::Uint(_))
+    {
+        return false;
+    }
+
+    let mut budget = limit.min(24).saturating_sub(body.basic_blocks.len());
+    let mut lengths = [0; 2];
+    let mut second = None;
+    let mut arrays = 0;
+    let mut zip = None;
+    let mut folded = false;
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        for stmt in &data.statements {
+            match &stmt.kind {
+                StatementKind::StorageAlloc(_)
+                | StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop => continue,
+                StatementKind::Assign((dest, Rvalue::Aggregate(AggregateKind::Array(elem), items))) => {
+                    if arrays == 2
+                        || !matches!(elem.kind(), ty::Uint(_))
+                        || !(2..=8).contains(&items.len())
+                        || !items.iter().all(|v| matches!(v, Operand::Constant(_)))
+                    {
+                        return false;
+                    }
+                    lengths[arrays] = items.len();
+                    arrays += 1;
+                    if arrays == 2 {
+                        second = Some(*dest);
+                    }
+                }
+                StatementKind::Assign(..) => {}
+                _ => return false,
+            }
+            let Some(rest) = budget.checked_sub(1) else { return false };
+            budget = rest;
+        }
+        match &data.terminator.kind {
+            TerminatorKind::Return
+            | TerminatorKind::Goto { .. }
+            | TerminatorKind::SwitchInt { .. } => {}
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target: Some(target),
+                unwind: UnwindAction::Continue | UnwindAction::Unreachable,
+                ..
+            } => {
+                let Some((did, _)) = func.const_fn_def() else { return false };
+                if let Some((producer, local, next)) = zip {
+                    if folded
+                        || did.krate != producer
+                        || tcx.opt_item_name(did).is_none_or(|name| name.as_str() != "fold")
+                        || bb != next
+                        || args.first().and_then(|a| a.node.place()) != Some(local)
+                    {
+                        return false;
+                    }
+                    folded = true;
+                } else {
+                    if arrays != 2
+                        || lengths[0] != lengths[1]
+                        || args.get(1).and_then(|a| a.node.place()) != second
+                        || !tcx.is_diagnostic_item(rustc_span::Symbol::intern("iter_zip"), did)
+                    {
+                        return false;
+                    }
+                    zip = Some((did.krate, *destination, *target));
+                }
+            }
+            _ => return false,
+        }
+    }
+    folded
 }
 
 // Only expose a three-block checked unsigned conversion. The sole call must be

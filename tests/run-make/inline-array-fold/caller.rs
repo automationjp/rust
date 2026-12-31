@@ -1,0 +1,9 @@
+extern crate weights;
+
+pub fn count(xs: &[u32]) -> u64 {
+    xs.iter().map(|&x| u64::from(weights::weighted(x).unwrap_or(17))).sum()
+}
+
+pub fn controls(x: u32) -> (Option<u8>, Option<u8>) {
+    (weights::large(x), weights::opaque(x))
+}
