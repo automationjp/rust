@@ -1559,6 +1559,15 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             }
             // When the divisor exceeds every possible dividend, the quotient
             // is zero and the remainder is the dividend. This excludes zero divisors.
+            (BinOp::Div | BinOp::Rem, Left(n), Right(d))
+                if matches!(lhs_ty.kind(), ty::Uint(_)) && self.or_lower_bound(d)? > n =>
+            {
+                if op == BinOp::Rem {
+                    lhs
+                } else {
+                    self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
+                }
+            }
             (BinOp::Div | BinOp::Rem, Right(v), divisor)
                 if match divisor {
                     Left(n) => unsigned_within_limit(v, n, false),
@@ -1623,6 +1632,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 let safe = match op {
                     BinOp::SubWithOverflow => match (a, b) {
                         (Right(x), Right(y)) => self.unsigned_ordered(y, x, false),
+                        (Right(x), Left(limit)) => self.or_lower_bound(x)? >= limit,
                         (Left(limit), Right(y)) => unsigned_within_limit(y, limit, true),
                         _ => false,
                     },
@@ -1683,6 +1693,19 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             {
                 self.insert_bool(false)
             }
+            (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Right(v), Left(limit))
+            | (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Left(limit), Right(v))
+                if matches!(lhs_ty.kind(), ty::Uint(_)) =>
+            {
+                let min = self.or_lower_bound(v)?;
+                let greater = matches!(op, BinOp::Gt | BinOp::Ge) == matches!(a, Right(_));
+                // Equality at the lower bound can only prove >= or disprove <.
+                let inclusive = matches!(op, BinOp::Le | BinOp::Ge);
+                if min < limit || (min == limit && greater != inclusive) {
+                    return None;
+                }
+                self.insert_bool(greater)
+            }
             (BinOp::Eq | BinOp::Ne, Right(v), Left(limit))
             | (BinOp::Eq | BinOp::Ne, Left(limit), Right(v))
                 if matches!(lhs_ty.kind(), ty::Uint(_))
@@ -1721,6 +1744,12 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         let Value::Constant { value, .. } = self.get(index) else { return None };
         let scalar = value.try_to_scalar_int()?;
         Some(scalar.to_bits(scalar.size()))
+    }
+
+    // Every bit in the constant mask is set in the unsigned result.
+    fn or_lower_bound(&self, index: VnIndex) -> Option<u128> {
+        let Value::BinaryOp(BinOp::BitOr, x, y) = self.get(index) else { return None };
+        self.constant_bits(y).or_else(|| self.constant_bits(x))
     }
 
     fn excludes_unsigned_value(&self, index: VnIndex, size: Size, candidate: u128) -> bool {
