@@ -1680,7 +1680,8 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             }
             (BinOp::Eq | BinOp::Ne, Right(v), Left(limit))
             | (BinOp::Eq | BinOp::Ne, Left(limit), Right(v))
-                if limit != 0 && unsigned_within_limit(v, limit, false) =>
+                if matches!(lhs_ty.kind(), ty::Uint(_))
+                    && self.excludes_unsigned_value(v, layout.size, limit) =>
             {
                 self.insert_bool(op == BinOp::Ne)
             }
@@ -1704,13 +1705,30 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         }
     }
 
+    fn constant_bits(&self, index: VnIndex) -> Option<u128> {
+        let Value::Constant { value, .. } = self.get(index) else { return None };
+        let scalar = value.try_to_scalar_int()?;
+        Some(scalar.to_bits(scalar.size()))
+    }
+
+    fn excludes_unsigned_value(&self, index: VnIndex, size: Size, candidate: u128) -> bool {
+        match self.get(index) {
+            Value::BinaryOp(op @ (BinOp::BitAnd | BinOp::BitOr), x, y) => {
+                let Some(mask) = self.constant_bits(y).or_else(|| self.constant_bits(x)) else {
+                    return false;
+                };
+                // A sparse AND can never set a missing bit. An OR must set every mask bit.
+                if op == BinOp::BitAnd { candidate & !mask != 0 } else { mask & !candidate != 0 }
+            }
+            _ => {
+                candidate != 0 && self.unsigned_upper_bound(index, size).is_some_and(|m| m < candidate)
+            }
+        }
+    }
+
     // Inspect one producer only. The caller checks that its result is unsigned.
     fn unsigned_upper_bound(&self, index: VnIndex, size: Size) -> Option<u128> {
-        let bits = |i| {
-            let Value::Constant { value, .. } = self.get(i) else { return None };
-            let scalar = value.try_to_scalar_int()?;
-            Some(scalar.to_bits(scalar.size()))
-        };
+        let bits = |i| self.constant_bits(i);
         match self.get(index) {
             // Even a non-contiguous mask provides an upper bound.
             Value::BinaryOp(BinOp::BitAnd, x, y) => bits(y).or_else(|| bits(x)),
