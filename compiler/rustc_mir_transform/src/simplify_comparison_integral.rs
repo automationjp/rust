@@ -196,12 +196,16 @@ fn find_branch_value_info<'tcx>(
             if matches!(op, BinOp::Eq | BinOp::Ne) {
                 return Some((op, bits, *to_switch_on));
             }
-            if !matches!(branch_value_ty.kind(), ty::Uint(_)) {
-                return None;
-            }
-            let (op, bits) =
-                unsigned_endpoint(op, matches!(left, Constant(_)), bits, size.unsigned_int_max())?;
-            Some((op, bits, *to_switch_on))
+            // Flipping the sign bit maps signed order to unsigned order.
+            // SwitchInt still needs the original target-width bit pattern.
+            let (bias, max) = match branch_value_ty.kind() {
+                ty::Uint(_) => (0, size.unsigned_int_max()),
+                ty::Int(_) => (1_u128 << (size.bits() - 1), size.unsigned_int_max()),
+                ty::Char => (0, char::MAX as u128),
+                _ => return None,
+            };
+            let (op, key) = unsigned_endpoint(op, matches!(left, Constant(_)), bits ^ bias, max)?;
+            Some((op, key ^ bias, *to_switch_on))
         }
         _ => None,
     }
