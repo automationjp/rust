@@ -386,7 +386,20 @@ fn index_range(
     }
     match op {
         BinOp::Rem if end < n => Some((input, true)),
-        BinOp::Rem => Some((WrappingRange { start: 0, end: n.checked_sub(1)? }, false)),
+        BinOp::Rem => {
+            let max = n.checked_sub(1)?;
+            let span = end - start;
+            // Skip the remainder calculation for a full period or a range straddling n.
+            if start >= n && span < max {
+                let last = end % n;
+                // Stepping back by the span stays in the same quotient exactly
+                // when it does not cross the preceding multiple of n.
+                if let Some(first) = last.checked_sub(span) {
+                    return Some((WrappingRange { start: first, end: last }, false));
+                }
+            }
+            Some((WrappingRange { start: 0, end: max }, false))
+        }
         BinOp::Div if n != 0 => {
             Some((WrappingRange { start: start / n, end: end / n }, n == 1))
         }

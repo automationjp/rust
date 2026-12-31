@@ -20,6 +20,9 @@ fn main() {
         "byte_complement_edge",
         "divided_edge",
         "signed_remainder",
+        "quotient_edge",
+        "quotient_cross",
+        "multiple_quotients",
     ];
     for case in checked.iter().copied().chain(["dynamic"]) {
         run_fail_with_args("indices", &[case]).assert_stderr_contains("index out of bounds");
@@ -45,6 +48,9 @@ fn main() {
         "divided_remainder",
         "shifted_remainder",
         "masked_remainder",
+        "within_quotient",
+        "quotient_offset",
+        "last_quotient",
     ] {
         assert!(!body(name).contains("index out of bounds"), "{name}\n{mir}");
     }

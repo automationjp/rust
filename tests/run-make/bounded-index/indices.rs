@@ -108,6 +108,30 @@ pub fn signed_remainder(xs: &[u8], i: i8) -> u8 {
     if xs.len() >= 11 { xs[(i % 11) as usize] } else { 0 }
 }
 
+pub fn within_quotient(xs: &[u8], i: usize) -> u8 {
+    if i >= 10 && i < 18 && xs.len() >= 8 { xs[i % 10] } else { 0 }
+}
+
+pub fn quotient_offset(xs: &[u8], i: usize) -> u8 {
+    if i >= 23 && i < 29 && xs.len() >= 6 { xs[i % 10 - 3] } else { 0 }
+}
+
+pub fn last_quotient(xs: &[u8], i: usize) -> u8 {
+    if i >= usize::MAX - 5 && xs.len() >= 6 { xs[i % 8 - 2] } else { 0 }
+}
+
+pub fn quotient_edge(xs: &[u8], i: usize) -> u8 {
+    if i >= 10 && i <= 18 && xs.len() >= 8 { xs[i % 10] } else { 0 }
+}
+
+pub fn quotient_cross(xs: &[u8], i: usize) -> u8 {
+    if i >= 18 && i < 22 && xs.len() >= 8 { xs[i % 10] } else { 0 }
+}
+
+pub fn multiple_quotients(xs: &[u8], i: usize) -> u8 {
+    if i >= 10 && i < 28 && xs.len() >= 8 { xs[i % 10] } else { 0 }
+}
+
 pub fn before_guard(xs: &[u8], i: usize) -> u8 {
     let index = i % 10;
     if xs.len() >= 10 { xs[index] } else { 0 }
@@ -177,6 +201,15 @@ fn main() {
         Some("signed_remainder") => {
             black_box(signed_remainder(black_box(&data[..11]), -1));
         }
+        Some("quotient_edge") => {
+            black_box(quotient_edge(black_box(&data[..8]), 18));
+        }
+        Some("quotient_cross") => {
+            black_box(quotient_cross(black_box(&data[..8]), 19));
+        }
+        Some("multiple_quotients") => {
+            black_box(multiple_quotients(black_box(&data[..8]), 19));
+        }
         Some("zero") => {
             black_box(divisor(black_box(&data), 1, black_box(0)));
         }
@@ -197,6 +230,10 @@ fn main() {
             }
             for len in 0..=data.len() {
                 let slice = black_box(&data[..len]);
+                for delta in 0..=6 {
+                    let expected = if len >= 6 && delta <= 5 { 6 - delta as u8 } else { 0 };
+                    assert_eq!(last_quotient(slice, usize::MAX - delta), expected);
+                }
                 for i in (0..=255).chain([usize::MAX]) {
                     let expected = if len >= 10 { 1 + (i % 10) as u8 } else { 0 };
                     assert_eq!(remainder(slice, i), expected);
@@ -222,6 +259,10 @@ fn main() {
                     assert_eq!(shifted_remainder(slice, i), expected);
                     let expected = if len >= 10 { 1 + ((i % 10) as u8 & !2) } else { 0 };
                     assert_eq!(masked_remainder(slice, i), expected);
+                    let expected = if len >= 8 && (10..18).contains(&i) { i as u8 - 9 } else { 0 };
+                    assert_eq!(within_quotient(slice, i), expected);
+                    let expected = if len >= 6 && (23..29).contains(&i) { i as u8 - 22 } else { 0 };
+                    assert_eq!(quotient_offset(slice, i), expected);
                 }
             }
         }
