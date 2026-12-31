@@ -530,20 +530,43 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
                     // Reduce the potential compile-time overhead.
                     && targets.all_targets().len() < 16 =>
             {
-                let is_bool = place.ty(self.local_decls, self.tcx).ty.is_bool();
+                let ty = place.ty(self.local_decls, self.tcx).ty;
+                let is_bool = ty.is_bool();
                 if is_bool && targets.all_values().iter().any(|val| val.get() > 1) {
                     return;
                 }
-                // CfgCache records one predecessor per edge, including repeated
-                // switch targets and the fallback. A single incoming edge thus
-                // also guarantees that exactly one case selects this block.
-                for (val, target) in targets.iter() {
-                    let successor = target.start_location();
-                    if self.has_unique_predecessor(successor.block) {
-                        assert_ne!(location.block, successor.block);
-                        let range = WrappingRange { start: val, end: val };
-                        self.insert_range(place, successor, range);
+                let mut cases = targets.iter().peekable();
+                while let Some((val, target)) = cases.next() {
+                    let mut range = WrappingRange { start: val, end: val };
+                    if !self.has_unique_predecessor(target) {
+                        if target == START_BLOCK
+                            || target == location.block
+                            || !matches!(ty.kind(), ty::Uint(_))
+                            || !matches!(discr, Operand::Copy(_))
+                            || !place.as_local().is_some_and(|l| self.ssa.num_direct_uses(l) >= 2)
+                        {
+                            continue;
+                        }
+                        // A shared arm such as `1 | 4 | 7` gives an inclusive bound.
+                        let mut count = 1;
+                        while let Some((value, _)) = cases.next_if(|&(_, bb)| bb == target) {
+                            range.start = range.start.min(value);
+                            range.end = range.end.max(value);
+                            count += 1;
+                        }
+                        // CfgCache counts edges, including the fallback. Reject
+                        // any other entry, even a non-adjacent case of this switch.
+                        if count != self.predecessors[target].len() {
+                            continue;
+                        }
+                        let Some(narrowed) = narrow_range(self.get_range(&place, location), range)
+                        else {
+                            continue;
+                        };
+                        range = narrowed;
                     }
+                    assert_ne!(location.block, target);
+                    self.insert_range(place, target.start_location(), range);
                 }
 
                 // FIXME: The range for the otherwise target be extend to more types.

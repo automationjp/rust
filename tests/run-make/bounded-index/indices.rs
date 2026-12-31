@@ -191,6 +191,65 @@ pub fn dynamic_remainder(i: usize, n: usize) -> bool {
     i % n < 10
 }
 
+pub fn shared_index(xs: &[u8], i: usize) -> u8 {
+    if xs.len() < 8 {
+        return 0;
+    }
+    match i {
+        1 | 4 | 7 => xs[i],
+        _ => 0,
+    }
+}
+
+pub fn shared_offset(xs: &[u8], i: usize) -> u8 {
+    if xs.len() < 5 {
+        return 0;
+    }
+    match i {
+        13 | 9 | 12 => xs[i - 9],
+        _ => 0,
+    }
+}
+
+pub fn shared_prior(xs: &[u8], i: usize) -> u8 {
+    if i < 2 || xs.len() < 6 {
+        return 0;
+    }
+    match i {
+        1 | 4 | 7 => xs[i - 2],
+        _ => 0,
+    }
+}
+
+pub fn shared_edge(xs: &[u8], i: usize) -> u8 {
+    if xs.len() < 8 {
+        return 0;
+    }
+    match i {
+        1 | 4 | 8 => xs[i],
+        _ => 0,
+    }
+}
+
+pub fn shared_join(xs: &[u8], i: usize, skip: bool) -> u8 {
+    if !skip {
+        match i {
+            1 | 4 | 7 => (),
+            _ => return 0,
+        }
+    }
+    if xs.len() >= 8 { xs[i] } else { 0 }
+}
+
+pub fn shared_fallback(xs: &[u8], i: usize) -> u8 {
+    match i {
+        1 | 4 | 7 => (),
+        3 => return 0,
+        _ => (),
+    }
+    if xs.len() >= 8 { xs[i] } else { 0 }
+}
+
 pub fn before_guard(xs: &[u8], i: usize) -> u8 {
     let index = i % 10;
     if xs.len() >= 10 { xs[index] } else { 0 }
@@ -278,6 +337,15 @@ fn main() {
         Some("truncating_top") => {
             black_box(truncating_top(black_box(&data[..6]), usize::MAX as u128 + 1));
         }
+        Some("shared_edge") => {
+            black_box(shared_edge(black_box(&data[..8]), 8));
+        }
+        Some("shared_join") => {
+            black_box(shared_join(black_box(&data[..8]), 8, black_box(true)));
+        }
+        Some("shared_fallback") => {
+            black_box(shared_fallback(black_box(&data[..8]), 8));
+        }
         Some("zero_remainder") => {
             black_box(dynamic_remainder(black_box(1), black_box(0)));
         }
@@ -351,6 +419,22 @@ fn main() {
                     let expected = if len >= 10 && i < 10 { i as u8 + 1 } else { 0 };
                     assert_eq!(word_index(slice, i as u64), expected);
                     assert_eq!(narrowed_byte(slice, i as u16), expected);
+                    let expected = match (len, i) {
+                        (8.., 1 | 4 | 7) => i as u8 + 1,
+                        _ => 0,
+                    };
+                    assert_eq!(shared_index(slice, i), expected);
+                    assert_eq!(shared_join(slice, i, false), expected);
+                    let expected = match (len, i) {
+                        (5.., 9 | 12 | 13) => i as u8 - 8,
+                        _ => 0,
+                    };
+                    assert_eq!(shared_offset(slice, i), expected);
+                    let expected = match (len, i) {
+                        (6.., 4 | 7) => i as u8 - 1,
+                        _ => 0,
+                    };
+                    assert_eq!(shared_prior(slice, i), expected);
                 }
             }
         }

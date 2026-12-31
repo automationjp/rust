@@ -26,6 +26,9 @@ fn main() {
         "word_edge",
         "truncating_byte",
         "truncating_top",
+        "shared_edge",
+        "shared_join",
+        "shared_fallback",
     ];
     for case in checked.iter().copied().chain(["dynamic"]) {
         run_fail_with_args("indices", &[case]).assert_stderr_contains("index out of bounds");
@@ -59,6 +62,9 @@ fn main() {
         "word_index",
         "narrowed_byte",
         "narrowed_top",
+        "shared_index",
+        "shared_offset",
+        "shared_prior",
     ] {
         assert!(!body(name).contains("index out of bounds"), "{name}\n{mir}");
     }
