@@ -1559,8 +1559,13 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             }
             // When the divisor exceeds every possible dividend, the quotient
             // is zero and the remainder is the dividend. This excludes zero divisors.
-            (BinOp::Div | BinOp::Rem, Right(v), Left(divisor))
-                if unsigned_within_limit(v, divisor, false) =>
+            (BinOp::Div | BinOp::Rem, Right(v), divisor)
+                if match divisor {
+                    Left(n) => unsigned_within_limit(v, n, false),
+                    Right(d) => {
+                        matches!(lhs_ty.kind(), ty::Uint(_)) && self.unsigned_ordered(v, d, true)
+                    }
+                } =>
             {
                 if op == BinOp::Rem {
                     v
@@ -1693,6 +1698,13 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             (BinOp::Eq, a, b) if a == b => self.insert_bool(true),
             (BinOp::Ne, Left(a), Left(b)) => self.insert_bool(a != b),
             (BinOp::Ne, a, b) if a == b => self.insert_bool(false),
+            // Strict order excludes equality even if neither value is a constant.
+            (BinOp::Eq | BinOp::Ne, Right(x), Right(y))
+                if matches!(lhs_ty.kind(), ty::Uint(_))
+                    && (self.unsigned_ordered(x, y, true) || self.unsigned_ordered(y, x, true)) =>
+            {
+                self.insert_bool(op == BinOp::Ne)
+            }
             _ => return None,
         };
 
