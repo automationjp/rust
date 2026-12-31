@@ -488,6 +488,21 @@ impl<'tcx> CodegenUnit<'tcx> {
         }
     }
 
+    /// Move items between two units whose size estimates are up to date.
+    /// Do not transfer the source unit's name, symbols or other metadata.
+    pub fn append_items(&mut self, source: &mut Self) {
+        let total_len = self.items.len() + source.items.len();
+        self.items.append(&mut source.items);
+        if self.items.len() == total_len {
+            // Disjoint item sets are additive. Avoid re-scanning the growing unit.
+            self.size_estimate += source.size_estimate;
+        } else {
+            // Shared inline copies must be counted only once.
+            self.compute_size_estimate();
+        }
+        source.size_estimate = 0;
+    }
+
     pub fn compute_size_estimate(&mut self) {
         // The size of a codegen unit as the sum of the sizes of the items
         // within it.
