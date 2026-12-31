@@ -30,7 +30,9 @@ fn main() {
     for case in checked.iter().copied().chain(["dynamic"]) {
         run_fail_with_args("indices", &[case]).assert_stderr_contains("index out of bounds");
     }
-    run_fail_with_args("indices", &["zero"]).assert_stderr_contains("divisor of zero");
+    for case in ["zero", "zero_remainder"] {
+        run_fail_with_args("indices", &[case]).assert_stderr_contains("divisor of zero");
+    }
 
     let mir = rfs::read_to_string("indices.mir");
     let body = |name: &str| {
@@ -64,4 +66,12 @@ fn main() {
         assert!(body(name).contains("index out of bounds"), "{name}\n{mir}");
     }
     assert!(body("divisor").contains("divisor of zero"), "{mir}");
+    assert!(body("dynamic_remainder").contains("divisor of zero"), "{mir}");
+    for name in ["named_remainder", "disjoint_indices"] {
+        assert!(body(name).contains("_0 = const true;"), "{name}\n{mir}");
+    }
+    assert!(body("moved_remainder").contains("_0 = const false;"), "{mir}");
+    for name in ["remainder_edge", "overlapping_indices", "dynamic_remainder"] {
+        assert!(body(name).contains(" = Lt("), "{name}\n{mir}");
+    }
 }

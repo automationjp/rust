@@ -107,14 +107,18 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
 
     // Normalize a comparison to "local op constant". Only equality is valid
     // for signed inputs here: the ranges below are ordered by unsigned bits.
-    fn comparison(&self, rhs: &Rvalue<'tcx>) -> Option<(Place<'tcx>, BinOp, u128, u128)> {
+    fn comparison(
+        &self,
+        rhs: &Rvalue<'tcx>,
+        for_branch: bool,
+    ) -> Option<(Place<'tcx>, BinOp, u128, u128)> {
         let Rvalue::BinaryOp(op, operands) = rhs else { return None };
         if !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
             return None;
         }
         let (input, constant, op) = match operands.as_ref() {
-            (Operand::Copy(input), Operand::Constant(c)) => (*input, c.const_, *op),
-            (Operand::Constant(c), Operand::Copy(input)) => {
+            (input, Operand::Constant(c)) => (input, c.const_, *op),
+            (Operand::Constant(c), input) => {
                 let swapped = match op {
                     BinOp::Lt => BinOp::Gt,
                     BinOp::Le => BinOp::Ge,
@@ -122,8 +126,15 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
                     BinOp::Ge => BinOp::Le,
                     _ => *op,
                 };
-                (*input, c.const_, swapped)
+                (input, c.const_, swapped)
             }
+            _ => return None,
+        };
+        // A final use can consume a known range, but recording new facts for
+        // that use would be pointless. Never carry facts past a move.
+        let input = match input {
+            Operand::Copy(place) => *place,
+            Operand::Move(place) if !for_branch => *place,
             _ => return None,
         };
         let local = input.as_local()?;
@@ -131,8 +142,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         if !(matches!(ty.kind(), ty::Uint(_))
             || (ty.is_integral() && matches!(op, BinOp::Eq | BinOp::Ne)))
             || constant.ty() != ty
-            || !self.is_ssa(input)
-            || self.ssa.num_direct_uses(local) < 2
+            || (for_branch && (!self.is_ssa(input) || self.ssa.num_direct_uses(local) < 2))
         {
             return None;
         }
@@ -165,7 +175,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         if test.as_local().is_none() || discr.place() != Some(*test) || !self.is_ssa(*test) {
             return;
         }
-        let Some((input, op, bits, max)) = self.comparison(rhs) else { return };
+        let Some((input, op, bits, max)) = self.comparison(rhs, true) else { return };
 
         // Carry the other endpoint through nested guards, e.g. x >= 8 && x < 16.
         let source = Location { block: bb, statement_index: data.statements.len() };
@@ -194,7 +204,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
     fn simplify_comparison(&self, rhs: &Rvalue<'tcx>, location: Location) -> Option<bool> {
         if let Rvalue::BinaryOp(op, operands) = rhs
             && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
-            && let (Operand::Copy(left), Operand::Copy(right)) = operands.as_ref()
+            && let (Some(left), Some(right)) = (operands.0.place(), operands.1.place())
         {
             // Separate guards on the index and length can imply index < length.
             let ty = self.local_decls[left.as_local()?].ty;
@@ -202,11 +212,11 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
                 return None;
             }
             // Only SSA places are entered into the range map.
-            let a = self.get_range(left, location)?;
-            let b = self.get_range(right, location)?;
+            let a = self.get_range(&left, location)?;
+            let b = self.get_range(&right, location)?;
             return test_ranges(*op, a, b);
         }
-        let (input, op, bits, _) = self.comparison(rhs)?;
+        let (input, op, bits, _) = self.comparison(rhs, false)?;
         let range = self.get_range(&input, location)?;
         test_ranges(op, range, WrappingRange { start: bits, end: bits })
     }

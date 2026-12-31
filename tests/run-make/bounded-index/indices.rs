@@ -166,6 +166,31 @@ pub fn truncating_top(xs: &[u8], i: u128) -> u8 {
     }
 }
 
+pub fn named_remainder(i: usize) -> bool {
+    let index = i % 10;
+    index < 10
+}
+
+pub fn moved_remainder(i: usize) -> bool {
+    10 <= i % 10
+}
+
+pub fn disjoint_indices(i: usize, j: usize) -> bool {
+    i % 10 < j % 10 + 10
+}
+
+pub fn remainder_edge(i: usize) -> bool {
+    i % 10 < 9
+}
+
+pub fn overlapping_indices(i: usize, j: usize) -> bool {
+    i % 10 < j % 10 + 9
+}
+
+pub fn dynamic_remainder(i: usize, n: usize) -> bool {
+    i % n < 10
+}
+
 pub fn before_guard(xs: &[u8], i: usize) -> u8 {
     let index = i % 10;
     if xs.len() >= 10 { xs[index] } else { 0 }
@@ -253,6 +278,9 @@ fn main() {
         Some("truncating_top") => {
             black_box(truncating_top(black_box(&data[..6]), usize::MAX as u128 + 1));
         }
+        Some("zero_remainder") => {
+            black_box(dynamic_remainder(black_box(1), black_box(0)));
+        }
         Some("zero") => {
             black_box(divisor(black_box(&data), 1, black_box(0)));
         }
@@ -270,6 +298,18 @@ fn main() {
                 let expected = if i < 10 { i + 1 } else { 0 };
                 assert_eq!(widened_guard(&data[..10], i), expected);
                 assert_eq!(widened_guard(&data[..9], i), 0);
+            }
+            for i in (0..=255).chain([usize::MAX]) {
+                let i = black_box(i);
+                assert!(named_remainder(i));
+                assert!(!moved_remainder(i));
+                assert_eq!(remainder_edge(i), i % 10 != 9);
+                assert_eq!(dynamic_remainder(i, black_box(11)), i % 11 != 10);
+                for j in 0..10 {
+                    let j = black_box(j);
+                    assert!(disjoint_indices(i, j));
+                    assert_eq!(overlapping_indices(i, j), i % 10 != 9 || j != 0);
+                }
             }
             for len in 0..=data.len() {
                 let slice = black_box(&data[..len]);
