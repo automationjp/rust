@@ -1572,7 +1572,8 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 if match divisor {
                     Left(n) => unsigned_within_limit(v, n, false),
                     Right(d) => {
-                        matches!(lhs_ty.kind(), ty::Uint(_)) && self.unsigned_ordered(v, d, true)
+                        matches!(lhs_ty.kind(), ty::Uint(_))
+                            && self.unsigned_ordered(v, d, true, layout.size)
                     }
                 } =>
             {
@@ -1631,7 +1632,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 };
                 let safe = match op {
                     BinOp::SubWithOverflow => match (a, b) {
-                        (Right(x), Right(y)) => self.unsigned_ordered(y, x, false),
+                        (Right(x), Right(y)) => self.unsigned_ordered(y, x, false, layout.size),
                         (Right(x), Left(limit)) => self.or_lower_bound(x)? >= limit,
                         (Left(limit), Right(y)) => unsigned_within_limit(y, limit, true),
                         _ => false,
@@ -1673,9 +1674,9 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 // producing operation. In particular, i % n need not be < m.
                 let (lo, hi) = if matches!(op, BinOp::Gt | BinOp::Ge) { (y, x) } else { (x, y) };
                 let strict = matches!(op, BinOp::Lt | BinOp::Gt);
-                if self.unsigned_ordered(lo, hi, strict) {
+                if self.unsigned_ordered(lo, hi, strict, layout.size) {
                     self.insert_bool(true)
-                } else if self.unsigned_ordered(hi, lo, !strict) {
+                } else if self.unsigned_ordered(hi, lo, !strict, layout.size) {
                     self.insert_bool(false)
                 } else {
                     return None;
@@ -1724,7 +1725,8 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             // Strict order excludes equality even if neither value is a constant.
             (BinOp::Eq | BinOp::Ne, Right(x), Right(y))
                 if matches!(lhs_ty.kind(), ty::Uint(_))
-                    && (self.unsigned_ordered(x, y, true) || self.unsigned_ordered(y, x, true)) =>
+                    && (self.unsigned_ordered(x, y, true, layout.size)
+                        || self.unsigned_ordered(y, x, true, layout.size)) =>
             {
                 self.insert_bool(op == BinOp::Ne)
             }
@@ -1790,16 +1792,31 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         }
     }
 
-    fn unsigned_ordered(&self, lo: VnIndex, hi: VnIndex, strict: bool) -> bool {
+    fn unsigned_ordered(&self, lo: VnIndex, hi: VnIndex, strict: bool, size: Size) -> bool {
         match self.get(lo) {
             // Reaching the result implies the divisor was nonzero. Its
             // preceding Assert is independent of this comparison.
-            Value::BinaryOp(BinOp::Rem, _, divisor) if divisor == hi => true,
-            _ if strict => false,
-            Value::BinaryOp(BinOp::Rem | BinOp::Div | BinOp::Shr, x, _) if x == hi => true,
-            Value::BinaryOp(BinOp::BitAnd, x, y) if x == hi || y == hi => true,
-            _ => matches!(self.get(hi), Value::BinaryOp(BinOp::BitOr, x, y) if x == lo || y == lo),
+            Value::BinaryOp(BinOp::Rem, _, divisor) if divisor == hi => return true,
+            Value::BinaryOp(BinOp::Rem | BinOp::Div | BinOp::Shr, x, _)
+                if !strict && x == hi =>
+            {
+                return true;
+            }
+            Value::BinaryOp(BinOp::BitAnd, x, y) if !strict && (x == hi || y == hi) => return true,
+            _ => {}
         }
+        let Value::BinaryOp(BinOp::BitOr, x, y) = self.get(hi) else { return false };
+        if !strict && (x == lo || y == lo) {
+            return true;
+        }
+        // For example, (a & 15) is strictly smaller than (b | 16).
+        // Touching endpoints only prove <=, never a zero quotient.
+        let Some(min) = self.constant_bits(y).or_else(|| self.constant_bits(x)) else {
+            return false;
+        };
+        self.unsigned_upper_bound(lo, size).is_some_and(|max| {
+            if strict { max < min } else { max <= min }
+        })
     }
 
     fn unsigned_width(&self, ty: Ty<'tcx>) -> Option<u64> {
