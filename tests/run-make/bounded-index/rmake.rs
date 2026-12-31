@@ -17,6 +17,9 @@ fn main() {
         "byte_wrap",
         "signed_offset",
         "variable_offset",
+        "byte_complement_edge",
+        "divided_edge",
+        "signed_remainder",
     ];
     for case in checked.iter().copied().chain(["dynamic"]) {
         run_fail_with_args("indices", &[case]).assert_stderr_contains("index out of bounds");
@@ -38,6 +41,10 @@ fn main() {
         "plus",
         "minus",
         "complement",
+        "byte_complement",
+        "divided_remainder",
+        "shifted_remainder",
+        "masked_remainder",
     ] {
         assert!(!body(name).contains("index out of bounds"), "{name}\n{mir}");
     }

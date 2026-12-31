@@ -218,21 +218,22 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         rhs: &Rvalue<'tcx>,
         location: Location,
     ) -> Option<(Place<'tcx>, WrappingRange, bool)> {
-        if let Rvalue::Cast(CastKind::IntToInt, Operand::Copy(input), to) = rhs {
+        if let Rvalue::Cast(CastKind::IntToInt, operand, to) = rhs {
+            let input = operand.place()?;
             let from = self.local_decls[input.as_local()?].ty;
             let ty::Uint(src) = from.kind() else { return None };
             let ty::Uint(dst) = to.kind() else { return None };
             let pointer_bits = self.tcx.data_layout.pointer_size().bits();
             let width = src.bit_width().unwrap_or(pointer_bits);
-            if width >= dst.bit_width().unwrap_or(pointer_bits) || !self.is_ssa(*input) {
+            if width >= dst.bit_width().unwrap_or(pointer_bits) || !self.is_ssa(input) {
                 return None;
             }
             // Zero extension preserves both bounds. Keep the cast itself since
             // the destination has a different type, even for a singleton range.
             let range = self
-                .get_range(input, location)
+                .get_range(&input, location)
                 .unwrap_or_else(|| WrappingRange::full(rustc_abi::Size::from_bits(width)));
-            return (range.start <= range.end).then_some((*input, range, false));
+            return (range.start <= range.end).then_some((input, range, false));
         }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };
         if matches!(op, BinOp::Add | BinOp::Sub) {
@@ -261,11 +262,12 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         if !matches!(op, BinOp::Rem | BinOp::Div | BinOp::BitAnd | BinOp::Shr) {
             return None;
         }
-        let (input, constant) = match args.as_ref() {
-            (Operand::Copy(p), Operand::Constant(c)) => (*p, c.const_),
-            (Operand::Constant(c), Operand::Copy(p)) if *op == BinOp::BitAnd => (*p, c.const_),
+        let (operand, constant) = match args.as_ref() {
+            (x, Operand::Constant(c)) => (x, c.const_),
+            (Operand::Constant(c), x) if *op == BinOp::BitAnd => (x, c.const_),
             _ => return None,
         };
+        let input = operand.place()?;
         let ty = self.local_decls[input.as_local()?].ty;
         let ty::Uint(src) = ty.kind() else { return None };
         if !self.is_ssa(input) {
@@ -284,7 +286,9 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         };
         let prior = self.get_range(&input, location).unwrap_or_else(|| WrappingRange::full(size));
         let (result, unchanged) = index_range(*op, n.to_bits(n.size()), prior, size.bits())?;
-        Some((input, result, unchanged))
+        // A moved temporary carries the same range, but the identity rewrite
+        // below emits a Copy. Keep the original operation for a Move.
+        Some((input, result, unchanged && matches!(operand, Operand::Copy(_))))
     }
 
     /// Get the known range at the location.

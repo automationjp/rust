@@ -80,6 +80,34 @@ pub fn variable_offset(xs: &[u8], i: usize, n: usize) -> u8 {
     if i < 10 && xs.len() >= 12 { xs[i + n] } else { 0 }
 }
 
+pub fn byte_complement(xs: &[u8], sum: u8) -> u8 {
+    if xs.len() >= 12 { xs[(11 - sum % 11) as usize] } else { 0 }
+}
+
+pub fn divided_remainder(xs: &[u8], i: usize) -> u8 {
+    if xs.len() >= 10 { xs[(i % 40) / 4] } else { 0 }
+}
+
+pub fn shifted_remainder(xs: &[u8], i: usize) -> u8 {
+    if xs.len() >= 10 { xs[(i % 40) >> 2] } else { 0 }
+}
+
+pub fn masked_remainder(xs: &[u8], i: usize) -> u8 {
+    if xs.len() >= 10 { xs[(i % 10) & 13] } else { 0 }
+}
+
+pub fn byte_complement_edge(xs: &[u8], sum: u8) -> u8 {
+    if xs.len() >= 11 { xs[(11 - sum % 11) as usize] } else { 0 }
+}
+
+pub fn divided_edge(xs: &[u8], i: usize) -> u8 {
+    if xs.len() >= 10 { xs[(i % 41) / 4] } else { 0 }
+}
+
+pub fn signed_remainder(xs: &[u8], i: i8) -> u8 {
+    if xs.len() >= 11 { xs[(i % 11) as usize] } else { 0 }
+}
+
 pub fn before_guard(xs: &[u8], i: usize) -> u8 {
     let index = i % 10;
     if xs.len() >= 10 { xs[index] } else { 0 }
@@ -140,6 +168,15 @@ fn main() {
         Some("variable_offset") => {
             black_box(variable_offset(black_box(&data[..12]), 9, 3));
         }
+        Some("byte_complement_edge") => {
+            black_box(byte_complement_edge(black_box(&data[..11]), 11));
+        }
+        Some("divided_edge") => {
+            black_box(divided_edge(black_box(&data[..10]), 40));
+        }
+        Some("signed_remainder") => {
+            black_box(signed_remainder(black_box(&data[..11]), -1));
+        }
         Some("zero") => {
             black_box(divisor(black_box(&data), 1, black_box(0)));
         }
@@ -178,6 +215,13 @@ fn main() {
                     assert_eq!(minus(slice, i), expected);
                     let expected = if len >= 12 { 12 - (i % 11) as u8 } else { 0 };
                     assert_eq!(complement(slice, i), expected);
+                    let expected = if len >= 12 { 12 - i as u8 % 11 } else { 0 };
+                    assert_eq!(byte_complement(slice, i as u8), expected);
+                    let expected = if len >= 10 { 1 + (i / 4 % 10) as u8 } else { 0 };
+                    assert_eq!(divided_remainder(slice, i), expected);
+                    assert_eq!(shifted_remainder(slice, i), expected);
+                    let expected = if len >= 10 { 1 + ((i % 10) as u8 & !2) } else { 0 };
+                    assert_eq!(masked_remainder(slice, i), expected);
                 }
             }
         }
