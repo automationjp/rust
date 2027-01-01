@@ -45,3 +45,20 @@ pub fn guarded_controls(x: u32) -> (Option<u8>, Option<u8>, Option<u8>, Option<u
 pub fn overloaded(x: u32) -> Option<u8> {
     weights::guarded_operator(x)
 }
+
+pub fn digits(x: u32) -> (Option<u8>, Option<u8>) {
+    (weights::five_digits(x), weights::six_digits(x))
+}
+
+pub fn closure_blocks(x: u32) -> (Option<u8>, u32, Option<u8>, u32) {
+    (
+        weights::typed(x),
+        weights::explicit_return(x),
+        weights::returned_call(x),
+        weights::prepared_lane(x),
+    )
+}
+
+pub fn byte_results(x: u32) -> (Option<u8>, Option<u8>, Option<u8>) {
+    (weights::sum_byte(x), weights::product_byte(x), weights::long_byte(x))
+}
