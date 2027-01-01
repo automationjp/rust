@@ -45,3 +45,7 @@ pub fn guarded_controls(x: u32) -> (Option<u8>, Option<u8>, Option<u8>, Option<u
 pub fn overloaded(x: u32) -> Option<u8> {
     weights::guarded_operator(x)
 }
+
+pub fn digits(x: u32) -> (Option<u8>, Option<u8>) {
+    (weights::five_digits(x), weights::six_digits(x))
+}

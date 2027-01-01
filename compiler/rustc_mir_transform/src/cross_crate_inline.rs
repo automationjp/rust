@@ -173,8 +173,15 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
             }
             // Non-leaves have separate, tighter budgets.
             if checker.calls != 0 {
-                if checker.calls > 1 || !matches!(tcx.sess.opts.optimize, OptLevel::Aggressive) {
+                if checker.calls > 1 {
                     return false;
+                }
+                if !matches!(tcx.sess.opts.optimize, OptLevel::Aggressive) {
+                    // At -O2 only consider guarded folds that can use masked arithmetic.
+                    return matches!(tcx.sess.opts.optimize, OptLevel::More)
+                        && mir.basic_blocks.len() == 6
+                        && tcx.sess.rust_target_features.contains(&sym::avx512f)
+                        && small_array_fold(tcx, mir, limit);
                 }
                 // The array test charges the whole body, including this block.
                 if mir.basic_blocks.len() != 3 {
@@ -212,7 +219,7 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
         || (statements == GUARDED_CAST_COST && guarded_cast_limit(tcx, mir).is_some())
 }
 
-// At -O3, allowing LLVM to see a short integer reduction can make a
+// Allowing LLVM to see a short integer reduction can make a
 // downstream loop vectorizable. Without masked arithmetic, restrict guarded
 // folds to short reductions whose division can become a shift or mask.
 fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) -> bool {
@@ -225,7 +232,11 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
     let input = body.local_decls[body.args_iter().next().unwrap()].ty;
     let straight = body.basic_blocks.len() == 3;
     let guarded_avx2 = !straight && !tcx.sess.rust_target_features.contains(&sym::avx512f);
-    let narrow = straight || guarded_avx2;
+    // Keep the more conservative -O2 budget even with AVX-512. It admits
+    // five decimal digits but only built-in operations on u32 lanes.
+    let masked_o2 = matches!(tcx.sess.opts.optimize, OptLevel::More);
+    let narrow = straight || guarded_avx2 || masked_o2;
+    let max_lanes = if masked_o2 { 5 } else { 4 };
     if straight {
         if input != tcx.types.u32 || body.return_ty() != tcx.types.u32 || tcx.sess.overflow_checks()
         {
@@ -239,7 +250,7 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
         {
             return false;
         }
-        if guarded_avx2
+        if narrow
             && (input != tcx.types.u32
                 || args.type_at(0) != tcx.types.u8
                 || tcx.sess.overflow_checks()
@@ -272,7 +283,7 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     if arrays == 2
                         || !matches!(elem.kind(), ty::Uint(_))
                         || !(2..=8).contains(&items.len())
-                        || (narrow && (*elem != tcx.types.u32 || items.len() > 4))
+                        || (narrow && (*elem != tcx.types.u32 || items.len() > max_lanes))
                         || !items.iter().all(|v| matches!(v, Operand::Constant(_)))
                     {
                         return false;
@@ -406,6 +417,7 @@ fn simple_lane_mapper(
         depth: u8,
         lanes: &[Option<hir::HirId>; 2],
         types: Option<&ty::TypeckResults<'_>>,
+        guarded_avx2: bool,
     ) -> bool {
         use hir::BinOpKind::*;
         match expr.kind {
@@ -421,7 +433,7 @@ fn simple_lane_mapper(
                             matches!(
                                 lit.node,
                                 rustc_ast::LitKind::Int(n, _)
-                                    if cheap_divisor(n.get(), types.is_some())
+                                    if cheap_divisor(n.get(), guarded_avx2)
                             )
                         }
                         hir::ExprKind::Path(hir::QPath::Resolved(_, path)) => {
@@ -435,8 +447,8 @@ fn simple_lane_mapper(
                     _ => false,
                 };
                 cheap
-                    && simple(lhs, depth - 1, lanes, types)
-                    && simple(rhs, depth - 1, lanes, types)
+                    && simple(lhs, depth - 1, lanes, types, guarded_avx2)
+                    && simple(rhs, depth - 1, lanes, types, guarded_avx2)
             }
             _ => false,
         }
@@ -458,8 +470,9 @@ fn simple_lane_mapper(
             }
         }
     }
-    // Guarded AVX2 candidates need built-in arithmetic throughout the mapper.
-    simple(body.value, 3, &lanes, guarded_avx2.then(|| tcx.typeck(mapper)))
+    // Guarded candidates need built-in arithmetic throughout the mapper.
+    let guarded = guarded_avx2 || matches!(tcx.sess.opts.optimize, OptLevel::More);
+    simple(body.value, 3, &lanes, guarded.then(|| tcx.typeck(mapper)), guarded_avx2)
 }
 
 // Unrolling a mapper that only forwards its inputs to a noinline function

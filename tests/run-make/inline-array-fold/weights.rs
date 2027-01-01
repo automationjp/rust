@@ -2,11 +2,8 @@ pub fn weighted(x: u32) -> Option<u8> {
     if x > 65535 {
         return None;
     }
-    let sum: u32 = [4096, 256, 16, 1]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(d, w)| (x / d % 16) * w)
-        .sum();
+    let sum: u32 =
+        [4096, 256, 16, 1].into_iter().zip([7, 5, 3, 1]).map(|(d, w)| (x / d % 16) * w).sum();
     Some((sum % 17) as u8)
 }
 
@@ -27,11 +24,8 @@ pub fn opaque(x: u32) -> Option<u8> {
     if x > 65535 {
         return None;
     }
-    let sum: u32 = [4096, 256, 16, 1]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(d, w)| (x / d % 16) * w)
-        .sum();
+    let sum: u32 =
+        [4096, 256, 16, 1].into_iter().zip([7, 5, 3, 1]).map(|(d, w)| (x / d % 16) * w).sum();
     Some((sum % 17) as u8)
 }
 
@@ -39,11 +33,8 @@ pub fn product(x: u32) -> Option<u8> {
     if x > 65535 {
         return None;
     }
-    let product: u32 = [4096, 256, 16, 1]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(d, w)| (x / d % 16) * w)
-        .product();
+    let product: u32 =
+        [4096, 256, 16, 1].into_iter().zip([7, 5, 3, 1]).map(|(d, w)| (x / d % 16) * w).product();
     Some((product % 17) as u8)
 }
 
@@ -98,28 +89,17 @@ pub fn prepared(x: u32) -> Option<u8> {
     if x > 65535 {
         return None;
     }
-    let sum: u32 = [4096, 256, 16, 1]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(d, w)| add(x / d % 16, d, w))
-        .sum();
+    let sum: u32 =
+        [4096, 256, 16, 1].into_iter().zip([7, 5, 3, 1]).map(|(d, w)| add(x / d % 16, d, w)).sum();
     Some((sum % 17) as u8)
 }
 
 pub fn lanes(x: u32) -> u32 {
-    [0u32, 4, 8, 12]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(shift, w)| ((x >> shift) & 15) * w)
-        .sum()
+    [0u32, 4, 8, 12].into_iter().zip([7, 5, 3, 1]).map(|(shift, w)| ((x >> shift) & 15) * w).sum()
 }
 
 pub fn variable_divisor(x: u32) -> u32 {
-    [1u32, 10, 100, 1000]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(d, w)| (x / (d | (x & 1))) * w)
-        .sum()
+    [1u32, 10, 100, 1000].into_iter().zip([7, 5, 3, 1]).map(|(d, w)| (x / (d | (x & 1))) * w).sum()
 }
 
 pub fn long_lanes(x: u32) -> u32 {
@@ -131,11 +111,7 @@ pub fn long_lanes(x: u32) -> u32 {
 }
 
 pub fn forwarded_lanes(x: u32) -> u32 {
-    [1, 10, 100, 1000]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(d, w)| digit(x, d, w))
-        .sum()
+    [1, 10, 100, 1000].into_iter().zip([7, 5, 3, 1]).map(|(d, w)| digit(x, d, w)).sum()
 }
 
 #[derive(Copy, Clone)]
@@ -209,46 +185,27 @@ pub fn borrowed(x: u32) -> Option<u8> {
 }
 
 pub fn decimal(x: u32) -> u32 {
-    [1u32, 10, 100, 1000]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(d, w)| (x / d % 10) * w)
-        .sum()
+    [1u32, 10, 100, 1000].into_iter().zip([7, 5, 3, 1]).map(|(d, w)| (x / d % 10) * w).sum()
 }
 
 pub fn from_input(x: u32) -> u32 {
-    [1u32, 10, 100, 1000]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(n, w)| (n / x % 10) * w)
-        .sum()
+    [1u32, 10, 100, 1000].into_iter().zip([7, 5, 3, 1]).map(|(n, w)| (n / x % 10) * w).sum()
 }
 
 pub fn zero_lane(x: u32) -> u32 {
-    [0u32, 10, 100, 1000]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(d, w)| (x / d % 10) * w)
-        .sum()
+    [0u32, 10, 100, 1000].into_iter().zip([7, 5, 3, 1]).map(|(d, w)| (x / d % 10) * w).sum()
 }
 
 pub fn reversed(x: u32) -> u32 {
-    [7u32, 5, 3, 1]
-        .into_iter()
-        .zip([1, 10, 100, 1000])
-        .map(|(w, d)| (x / d % 10) * w)
-        .sum()
+    [7u32, 5, 3, 1].into_iter().zip([1, 10, 100, 1000]).map(|(w, d)| (x / d % 10) * w).sum()
 }
 
 pub fn guarded_decimal(x: u32) -> Option<u8> {
     if x > 65535 {
         return None;
     }
-    let sum: u32 = [1000, 100, 10, 1]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(d, w)| (x / d % 10) * w)
-        .sum();
+    let sum: u32 =
+        [1000, 100, 10, 1].into_iter().zip([7, 5, 3, 1]).map(|(d, w)| (x / d % 10) * w).sum();
     Some((sum % 17) as u8)
 }
 
@@ -256,11 +213,8 @@ pub fn guarded_modulus(x: u32) -> Option<u8> {
     if x > 65535 {
         return None;
     }
-    let sum: u32 = [4096, 256, 16, 1]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(d, w)| (x / d % 10) * w)
-        .sum();
+    let sum: u32 =
+        [4096, 256, 16, 1].into_iter().zip([7, 5, 3, 1]).map(|(d, w)| (x / d % 10) * w).sum();
     Some((sum % 17) as u8)
 }
 
@@ -280,11 +234,8 @@ pub fn guarded_denominator(x: u32) -> Option<u8> {
     if x > 65535 {
         return None;
     }
-    let sum: u32 = [1000, 100, 10, 1]
-        .into_iter()
-        .zip([7, 5, 3, 1])
-        .map(|(d, w)| (x / d % 16) * w)
-        .sum();
+    let sum: u32 =
+        [1000, 100, 10, 1].into_iter().zip([7, 5, 3, 1]).map(|(d, w)| (x / d % 16) * w).sum();
     Some((sum % 17) as u8)
 }
 
@@ -308,4 +259,28 @@ pub fn guarded_operator(x: u32) -> Option<u8> {
         .map(|(shift, w)| ((sample >> shift) & 15) * w)
         .sum();
     Some((sum % 17) as u8)
+}
+
+pub fn five_digits(x: u32) -> Option<u8> {
+    if x >= 100_000 {
+        return None;
+    }
+    let value: u32 = [1u32, 10, 100, 1000, 10000]
+        .into_iter()
+        .zip([2, 3, 4, 5, 6])
+        .map(|(d, w)| x / d % 10 * w)
+        .sum();
+    Some(((11 - value % 11) % 10) as u8)
+}
+
+pub fn six_digits(x: u32) -> Option<u8> {
+    if x >= 1_000_000 {
+        return None;
+    }
+    let value: u32 = [1u32, 10, 100, 1000, 10000, 100000]
+        .into_iter()
+        .zip([2, 3, 4, 5, 6, 7])
+        .map(|(d, w)| x / d % 10 * w)
+        .sum();
+    Some(((11 - value % 11) % 10) as u8)
 }
