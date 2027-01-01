@@ -5,7 +5,7 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::LocalDefId;
 use rustc_middle::mir::*;
 use rustc_middle::query::Providers;
-use rustc_middle::ty::{self, TyCtxt};
+use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_session::config::{InliningThreshold, OptLevel};
 use rustc_span::{bug, sym};
 
@@ -71,9 +71,8 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
         // FIXME(f16,f128): inline on affected targets to avoid codegen for
         // unused functions when building `core`. Inspect the existing type
         // lists directly, including signatures longer than eight types.
-        let unreliable = |ty| {
-            (!reliable_f16 && ty == tcx.types.f16) || (!reliable_f128 && ty == tcx.types.f128)
-        };
+        let unreliable =
+            |ty| (!reliable_f16 && ty == tcx.types.f16) || (!reliable_f128 && ty == tcx.types.f128);
         let needs_inline = if is_closure {
             let closure_ty = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
             match closure_ty.kind() {
@@ -266,7 +265,10 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                 | StatementKind::StorageLive(_)
                 | StatementKind::StorageDead(_)
                 | StatementKind::Nop => continue,
-                StatementKind::Assign((dest, Rvalue::Aggregate(AggregateKind::Array(elem), items))) => {
+                StatementKind::Assign((
+                    dest,
+                    Rvalue::Aggregate(AggregateKind::Array(elem), items),
+                )) => {
                     if arrays == 2
                         || !matches!(elem.kind(), ty::Uint(_))
                         || !(2..=8).contains(&items.len())
@@ -349,18 +351,17 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     }
                     let captures = env.as_closure().upvar_tys();
                     if captures.len() != 2
-                        || !captures.iter().any(|ty| {
-                            matches!(ty.kind(), ty::Closure(op, _) if op.krate == producer)
-                        })
+                        || !captures.iter().any(
+                            |ty| matches!(ty.kind(), ty::Closure(op, _) if op.krate == producer),
+                        )
                     {
                         return false;
                     }
                     if narrow {
-                        let avx2 = rustc_span::Symbol::intern("avx2");
-                        if !tcx.sess.rust_target_features.contains(&avx2)
-                            || !captures.iter().any(|ty| {
-                                simple_lane_mapper(tcx, ty, divisors, guarded_avx2)
-                            })
+                        if !tcx.sess.rust_target_features.contains(&sym::avx2)
+                            || !captures
+                                .iter()
+                                .any(|ty| simple_lane_mapper(tcx, ty, divisors, guarded_avx2))
                         {
                             return false;
                         }
@@ -373,7 +374,7 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     if arrays != 2
                         || lengths[0] != lengths[1]
                         || right.node.place() != second
-                        || !tcx.is_diagnostic_item(rustc_span::Symbol::intern("iter_zip"), did)
+                        || !tcx.is_diagnostic_item(sym::iter_zip, did)
                     {
                         return false;
                     }
@@ -396,7 +397,7 @@ fn cheap_divisor(n: u128, guarded_avx2: bool) -> bool {
 // Avoid duplicating calls or expensive loop bodies hidden inside the mapper.
 fn simple_lane_mapper(
     tcx: TyCtxt<'_>,
-    capture: ty::Ty<'_>,
+    capture: Ty<'_>,
     divisors: [bool; 2],
     guarded_avx2: bool,
 ) -> bool {
@@ -433,7 +434,9 @@ fn simple_lane_mapper(
                     },
                     _ => false,
                 };
-                cheap && simple(lhs, depth - 1, lanes, types) && simple(rhs, depth - 1, lanes, types)
+                cheap
+                    && simple(lhs, depth - 1, lanes, types)
+                    && simple(rhs, depth - 1, lanes, types)
             }
             _ => false,
         }
@@ -448,7 +451,9 @@ fn simple_lane_mapper(
         && fields.len() == 2
     {
         for (i, field) in fields.iter().enumerate() {
-            if divisors[i] && let hir::PatKind::Binding(_, id, _, None) = field.kind {
+            if divisors[i]
+                && let hir::PatKind::Binding(_, id, _, None) = field.kind
+            {
                 lanes[i] = Some(id);
             }
         }
@@ -460,17 +465,18 @@ fn simple_lane_mapper(
 // Unrolling a mapper that only forwards its inputs to a noinline function
 // duplicates calls at each use site. Check the local closure's source without
 // recursively requesting optimized MIR. Keep arithmetic in arguments eligible.
-fn forwards_to_noinline(tcx: TyCtxt<'_>, capture: ty::Ty<'_>) -> bool {
+fn forwards_to_noinline(tcx: TyCtxt<'_>, capture: Ty<'_>) -> bool {
     let ty::Closure(mapper, _) = capture.kind() else { return false };
     let Some(mapper) = mapper.as_local() else { return false };
     let Some(body) = tcx.hir_maybe_body_owned_by(mapper) else { return false };
     let expr = match body.value.kind {
-        hir::ExprKind::Block(block, _) if block.stmts.is_empty() => block.expr.unwrap_or(body.value),
+        hir::ExprKind::Block(block, _) if block.stmts.is_empty() => {
+            block.expr.unwrap_or(body.value)
+        }
         _ => body.value,
     };
-    let paths = |args: &[hir::Expr<'_>]| {
-        args.iter().all(|arg| matches!(arg.kind, hir::ExprKind::Path(_)))
-    };
+    let paths =
+        |args: &[hir::Expr<'_>]| args.iter().all(|arg| matches!(arg.kind, hir::ExprKind::Path(_)));
     let (types, did, args) = match expr.kind {
         hir::ExprKind::Call(callee, args) if paths(args) => {
             let hir::ExprKind::Path(path) = callee.kind else { return false };
