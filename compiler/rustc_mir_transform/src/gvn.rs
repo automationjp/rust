@@ -1701,6 +1701,17 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             | (BinOp::BitAnd | BinOp::BitOr, Left(mask), Right(v))
                 if matches!(lhs_ty.kind(), ty::Uint(_)) =>
             {
+                // All bits of the outer mask are already set by the inner OR.
+                // AND extracts just those bits, while OR leaves v unchanged.
+                if let Some(set) = self.or_lower_bound(v)
+                    && mask & !set == 0
+                {
+                    return Some(if op == BinOp::BitOr {
+                        v
+                    } else {
+                        self.insert_scalar(lhs_ty, Scalar::from_uint(mask, layout.size))
+                    });
+                }
                 let max = self.unsigned_upper_bound(v, layout.size)?;
                 // For an AND with a constant, the bound is the mask itself.
                 // Other producers can set any low bit up to their upper bound.
