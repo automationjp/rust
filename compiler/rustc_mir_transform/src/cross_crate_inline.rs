@@ -23,13 +23,14 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
         return false;
     }
 
-    let is_closure = tcx.is_closure_like(def_id.to_def_id());
-    // This just reproduces the logic from Instance::requires_inline.
-    match tcx.def_kind(def_id) {
+    // Classify closures here so the signature and budget checks can reuse
+    // the same def_kind query. Coroutines also have DefKind::Closure.
+    let is_closure = match tcx.def_kind(def_id) {
         DefKind::Ctor(..) | DefKind::SyntheticCoroutineBody => return true,
-        DefKind::Fn | DefKind::AssocFn | DefKind::Closure => {}
+        DefKind::Fn | DefKind::AssocFn => false,
+        DefKind::Closure => true,
         _ => return false,
-    }
+    };
 
     // From this point on, it is valid to return true or false.
     if tcx.sess.opts.unstable_opts.cross_crate_inline_threshold == InliningThreshold::Always {
