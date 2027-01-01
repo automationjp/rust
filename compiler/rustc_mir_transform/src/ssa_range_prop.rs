@@ -295,6 +295,23 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             return Some((input, range, false));
         }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };
+        if matches!(op, BinOp::Shr | BinOp::Shl)
+            && let (Some(left), Some(right)) = (args.0.place(), args.1.place())
+        {
+            let count = self.get_range(&right, location)?;
+            if !matches!(self.local_decls[right.as_local()?].ty.kind(), ty::Uint(_)) {
+                return None;
+            }
+            let ty::Uint(uint) = self.local_decls[left.as_local()?].ty.kind() else {
+                return None;
+            };
+            let width =
+                uint.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+            let size = rustc_abi::Size::from_bits(width);
+            let input =
+                self.get_range(&left, location).unwrap_or_else(|| WrappingRange::full(size));
+            return Some((left, shift_range(*op, input, count, width)?, false));
+        }
         if !self.ranges.is_empty()
             && matches!(
                 op,
@@ -494,6 +511,32 @@ fn narrow_range(prior: Option<WrappingRange>, next: WrappingRange) -> Option<Wra
     let start = old.start.max(next.start);
     let end = old.end.min(next.end);
     (start <= end).then_some(WrappingRange { start, end })
+}
+
+// The count can have a different width. Reject any shift requiring
+// masking, and any left shift that could discard a significant bit.
+fn shift_range(
+    op: BinOp,
+    input: WrappingRange,
+    count: WrappingRange,
+    width: u64,
+) -> Option<WrappingRange> {
+    if input.start > input.end || count.start > count.end || count.end >= u128::from(width) {
+        return None;
+    }
+    match op {
+        BinOp::Shr => {
+            Some(WrappingRange { start: input.start >> count.end, end: input.end >> count.start })
+        }
+        BinOp::Shl => {
+            let max = rustc_abi::Size::from_bits(width).unsigned_int_max();
+            if input.end > max >> count.end {
+                return None;
+            }
+            Some(WrappingRange { start: input.start << count.start, end: input.end << count.end })
+        }
+        _ => None,
+    }
 }
 
 // Unsigned division increases with the dividend and decreases with the
