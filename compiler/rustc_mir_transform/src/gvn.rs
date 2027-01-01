@@ -2704,6 +2704,19 @@ struct StorageChecker<'a, 'tcx> {
 }
 
 impl<'a, 'tcx> Visitor<'tcx> for StorageChecker<'a, 'tcx> {
+    fn visit_operand(&mut self, operand: &Operand<'tcx>, location: Location) {
+        // A projected Copy and a projected Move have the same local
+        // context. Only the latter can be rewritten by StorageRemover.
+        if !self.may_rewrite
+            && let Operand::Move(place) = *operand
+            && !place.is_indirect_first_projection()
+            && self.reused_locals.contains(place.local)
+        {
+            self.may_rewrite = true;
+        }
+        self.super_operand(operand, location);
+    }
+
     fn visit_local(&mut self, local: Local, context: PlaceContext, location: Location) {
         if !self.reused_locals.contains(local) {
             return;
@@ -2711,14 +2724,10 @@ impl<'a, 'tcx> Visitor<'tcx> for StorageChecker<'a, 'tcx> {
 
         match context {
             // Keep marker sites even before a later use invalidates storage.
-            // Projected moves are reported as Projection, not Move.
             PlaceContext::NonUse(NonUseContext::StorageLive | NonUseContext::StorageDead) => {
                 self.may_rewrite = true;
                 return;
             }
-            PlaceContext::NonMutatingUse(
-                NonMutatingUseContext::Move | NonMutatingUseContext::Projection,
-            ) => self.may_rewrite = true,
             // These mutating uses do not require the local to be initialized,
             // so we cannot use our maybe-uninit check on them.
             // However, GVN doesn't introduce or move mutations,
