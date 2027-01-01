@@ -541,6 +541,16 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             kind,
             provenance,
         });
+        // The interpreter has no stack for local addresses, and reborrowing
+        // a dynamic pointer requires evaluating that pointer first. Keep the
+        // address itself available for symbolic dereferences.
+        let dynamic = match base {
+            AddressBase::Local(_) => true,
+            AddressBase::Deref(pointer) => matches!(self.evaluated[pointer], Some(None)),
+        };
+        if dynamic {
+            self.evaluated[index] = Some(None);
+        }
         Some(index)
     }
 
