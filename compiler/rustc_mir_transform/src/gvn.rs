@@ -967,6 +967,9 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     /// Simplify the projection chain if we know better.
     #[instrument(level = "trace", skip(self))]
     fn simplify_place_projection(&mut self, place: &mut Place<'tcx>, location: Location) {
+        if place.projection.is_empty() {
+            return;
+        }
         // If the projection is indirect, we treat the local as a value, so can replace it with
         // another local.
         if place.is_indirect_first_projection()
@@ -2402,19 +2405,14 @@ impl<'tcx> VnState<'_, '_, 'tcx> {
         loc: Location,
         allow_complex_projection: bool,
     ) -> Option<Place<'tcx>> {
+        // A dominating local already represents the entire value.
+        if let Some(local) = self.try_as_local(index, loc) {
+            return Some(Place::from(local));
+        }
+
         let mut projection = SmallVec::<[PlaceElem<'tcx>; 1]>::new();
         loop {
-            if let Some(local) = self.try_as_local(index, loc) {
-                projection.reverse();
-                let place =
-                    Place { local, projection: self.tcx.mk_place_elems(projection.as_slice()) };
-                return Some(place);
-            } else if projection.last() == Some(&PlaceElem::Deref) {
-                // `Deref` can only be the first projection in a place.
-                // If we are here, we failed to find a local, and we already have a `Deref`.
-                // Trying to add projections will only result in an ill-formed place.
-                return None;
-            } else if let Value::Projection(pointer, proj) = self.get(index)
+            if let Value::Projection(pointer, proj) = self.get(index)
                 && (allow_complex_projection || proj.is_stable_offset())
                 && let Some(proj) = self.try_as_place_elem(self.ty(index), proj, loc)
             {
@@ -2431,6 +2429,14 @@ impl<'tcx> VnState<'_, '_, 'tcx> {
                 }
                 projection.push(proj);
                 index = pointer;
+                if let Some(local) = self.try_as_local(index, loc) {
+                    projection.reverse();
+                    return Some(Place { local, projection: self.tcx.mk_place_elems(&projection) });
+                }
+                // A dereference can only appear at the root of a place.
+                if proj == PlaceElem::Deref {
+                    return None;
+                }
             } else {
                 return None;
             }
