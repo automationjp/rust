@@ -18,6 +18,7 @@ use rustc_middle::mir::visit::MutVisitor;
 use rustc_middle::mir::{BasicBlock, Body, Location, Operand, Place, TerminatorKind, *};
 use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 use rustc_span::DUMMY_SP;
+use smallvec::SmallVec;
 
 use crate::PassPolicy;
 use crate::ssa::SsaUses;
@@ -70,8 +71,9 @@ struct RangeSet<'tcx, 'body, 'a> {
     ssa: &'a SsaUses,
     local_decls: &'body LocalDecls<'tcx>,
     dominators: &'a Dominators<BasicBlock>,
-    /// Known ranges at each locations.
-    ranges: FxHashMap<Place<'tcx>, Vec<(Location, WrappingRange)>>,
+    /// Most places have only one range. Keep it in the map entry to avoid
+    /// allocating a separate buffer for each of those places.
+    ranges: FxHashMap<Place<'tcx>, SmallVec<[(Location, WrappingRange); 1]>>,
     /// Only singleton ranges can replace individual operands with constants.
     has_singleton: bool,
     predecessors: &'a Predecessors,

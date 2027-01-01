@@ -102,3 +102,25 @@ pub fn narrowed_then_constant(x: u8) -> (bool, u8) {
     };
     (in_bounds, value)
 }
+
+// The three facts about x exceed the inline capacity. Check that all are
+// retained and none applies to the fallback.
+// CHECK-LABEL: fn independent_arms(
+// CHECK: switchInt(copy _1) -> [1: [[ONE:bb[0-9]+]], 4: [[FOUR:bb[0-9]+]],
+// CHECK-SAME: 7: [[SEVEN:bb[0-9]+]], otherwise: [[REST:bb[0-9]+]]]
+// CHECK: [[REST]]: {
+// CHECK: _0 = copy _1;
+// CHECK: [[SEVEN]]: {
+// CHECK: = const 7_u8;
+// CHECK: [[FOUR]]: {
+// CHECK: = const 4_u8;
+// CHECK: [[ONE]]: {
+// CHECK: _0 = const 1_u8;
+pub fn independent_arms(x: u8) -> u8 {
+    match x {
+        1 => x,
+        4 => x ^ 2,
+        7 => x ^ 3,
+        _ => x,
+    }
+}
