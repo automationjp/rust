@@ -58,3 +58,7 @@ pub fn closure_blocks(x: u32) -> (Option<u8>, u32, Option<u8>, u32) {
         weights::prepared_lane(x),
     )
 }
+
+pub fn byte_results(x: u32) -> (Option<u8>, Option<u8>, Option<u8>) {
+    (weights::sum_byte(x), weights::product_byte(x), weights::long_byte(x))
+}

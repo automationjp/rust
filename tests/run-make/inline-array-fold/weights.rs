@@ -331,3 +331,39 @@ pub fn prepared_lane(x: u32) -> u32 {
         })
         .sum()
 }
+
+pub fn sum_byte(x: u32) -> Option<u8> {
+    if x >= 100_000 {
+        return None;
+    }
+    let sum: u32 = [10000u32, 1000, 100, 10, 1]
+        .into_iter()
+        .zip([6, 5, 4, 3, 2])
+        .map(|(d, w)| (x / d % 10) * w)
+        .sum();
+    Some(sum as u8)
+}
+
+pub fn product_byte(x: u32) -> Option<u8> {
+    if x >= 100_000 {
+        return None;
+    }
+    let product: u32 = [10000u32, 1000, 100, 10, 1]
+        .into_iter()
+        .zip([6, 5, 4, 3, 2])
+        .map(|(d, w)| (x / d % 10) * w)
+        .product();
+    Some(product as u8)
+}
+
+pub fn long_byte(x: u32) -> Option<u8> {
+    if x >= 1_000_000 {
+        return None;
+    }
+    let sum: u32 = [100000u32, 10000, 1000, 100, 10, 1]
+        .into_iter()
+        .zip([7, 6, 5, 4, 3, 2])
+        .map(|(d, w)| (x / d % 10) * w)
+        .sum();
+    Some(sum as u8)
+}

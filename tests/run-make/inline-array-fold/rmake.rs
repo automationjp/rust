@@ -3,22 +3,23 @@
 use run_make_support::rustc;
 
 fn main() {
-    for (feature, level, threshold, vectorize, expected, lanes, guarded, decimal) in [
-        ("+avx512f", "3", 100, true, true, true, true, true),
-        ("+avx2,-avx512f", "3", 100, true, false, true, true, false),
-        ("-avx512f,-avx2", "3", 100, true, false, false, false, false),
-        ("+avx512f", "2", 100, true, false, false, true, true),
-        ("+avx512f", "2", 19, true, false, false, false, false),
-        ("+avx512f", "2", 22, true, false, false, true, true),
-        ("+avx512f", "2", 100, false, false, false, false, false),
-        ("+avx512f", "1", 100, true, false, false, false, false),
-        ("+avx512f", "3", 12, true, false, true, false, false),
-        ("+avx2", "3", 11, true, false, false, false, false),
-        ("+avx2", "3", 19, true, false, true, false, false),
-        ("+avx2", "3", 20, true, false, true, true, false),
-        ("+avx2", "2", 100, true, false, false, false, false),
-        ("+avx2", "3", 100, false, false, false, false, false),
-        ("+avx512f", "3", 100, false, false, false, false, false),
+    for (feature, level, threshold, vectorize, expected, lanes, guarded, decimal, direct) in [
+        ("+avx512f", "3", 100, true, true, true, true, true, true),
+        ("+avx2,-avx512f", "3", 100, true, false, true, true, false, true),
+        ("-avx512f,-avx2", "3", 100, true, false, false, false, false, false),
+        ("+avx512f", "2", 100, true, false, false, true, true, true),
+        ("+avx512f", "2", 19, true, false, false, false, false, true),
+        ("+avx512f", "2", 22, true, false, false, true, true, true),
+        ("+avx512f", "2", 100, false, false, false, false, false, false),
+        ("+avx512f", "1", 100, true, false, false, false, false, false),
+        ("+avx512f", "3", 12, true, false, true, false, false, false),
+        ("+avx2", "3", 11, true, false, false, false, false, false),
+        ("+avx2", "3", 18, true, false, true, false, false, false),
+        ("+avx2", "3", 19, true, false, true, false, false, true),
+        ("+avx2", "3", 20, true, false, true, true, false, true),
+        ("+avx2", "2", 100, true, false, false, false, false, false),
+        ("+avx2", "3", 100, false, false, false, false, false, false),
+        ("+avx512f", "3", 100, false, false, false, false, false, false),
     ] {
         let mut lib = rustc();
         lib.input("weights.rs")
@@ -44,6 +45,9 @@ fn main() {
             .run()
             .stdout_utf8();
         let local = |name: &str| items.contains(&format!("MONO_ITEM fn weights::{name} @@"));
+        assert_eq!(local("sum_byte"), direct, "{items}");
+        assert_eq!(local("product_byte"), decimal || (level == "2" && direct), "{items}");
+        assert_eq!(local("long_byte"), expected, "{items}");
         assert_eq!(local("weighted"), guarded, "{items}");
         assert_eq!(local("typed"), guarded, "{items}");
         assert_eq!(local("explicit_return"), lanes, "{items}");

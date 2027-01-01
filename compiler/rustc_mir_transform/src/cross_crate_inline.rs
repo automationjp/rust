@@ -221,8 +221,8 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
 }
 
 // Allowing LLVM to see a short integer reduction can make a
-// downstream loop vectorizable. Without masked arithmetic, restrict guarded
-// folds to short reductions whose division can become a shift or mask.
+// downstream loop vectorizable. Without masked arithmetic, allow decimal
+// divisors only when the guarded sum narrows directly to the return byte.
 fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) -> bool {
     if body.arg_count != 1
         || !(3..=8).contains(&body.basic_blocks.len())
@@ -237,7 +237,6 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
     // five decimal digits but only built-in operations on u32 lanes.
     let masked_o2 = matches!(tcx.sess.opts.optimize, OptLevel::More);
     let narrow = straight || guarded_avx2 || masked_o2;
-    let max_lanes = if masked_o2 { 5 } else { 4 };
     if straight {
         if input != tcx.types.u32 || body.return_ty() != tcx.types.u32 || tcx.sess.overflow_checks()
         {
@@ -267,6 +266,11 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
     if narrow && !tcx.sess.rust_target_features.contains(&sym::avx2) {
         return false;
     }
+    // For a guarded sum, another division after the fold can make the
+    // downstream loop too expensive for AVX2 vectorization.
+    let direct_sum = guarded_avx2 && returns_sum_byte(body);
+    let powers_only = guarded_avx2 && !direct_sum;
+    let max_lanes = if masked_o2 || direct_sum { 5 } else { 4 };
     let mut budget = limit.min(24).saturating_sub(body.basic_blocks.len());
     let mut lengths = [0; 2];
     let mut first_iter = None;
@@ -296,7 +300,7 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     }
                     if narrow {
                         divisors[arrays] = items.iter().all(|op| {
-                            unsigned_bits(op).is_some_and(|x| cheap_divisor(x, guarded_avx2))
+                            unsigned_bits(op).is_some_and(|x| cheap_divisor(x, powers_only))
                         });
                         if arrays == 0 {
                             first_iter = Some(*dest);
@@ -377,7 +381,7 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     if narrow {
                         if !captures
                             .iter()
-                            .any(|ty| simple_lane_mapper(tcx, ty, divisors, guarded_avx2))
+                            .any(|ty| simple_lane_mapper(tcx, ty, divisors, powers_only, !straight))
                         {
                             return false;
                         }
@@ -406,8 +410,38 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
     folded
 }
 
-fn cheap_divisor(n: u128, guarded_avx2: bool) -> bool {
-    (1..=u128::from(u32::MAX)).contains(&n) && (!guarded_avx2 || n.is_power_of_two())
+// The zip/fold check below the signature filter admits exactly one
+// three-argument call. Only a zero seed and a direct Some(sum as u8)
+// on its return edge qualify for the larger budget.
+fn returns_sum_byte(body: &Body<'_>) -> bool {
+    body.basic_blocks.iter().any(|block| {
+        let TerminatorKind::Call { args, destination, target: Some(next), .. } =
+            &block.terminator.kind
+        else {
+            return false;
+        };
+        let [_, seed, _] = &args[..] else { return false };
+        if unsigned_bits(&seed.node) != Some(0) {
+            return false;
+        }
+        let mut assignments = body[*next].statements.iter().filter_map(|s| s.kind.as_assign());
+        let Some((byte, Rvalue::Cast(CastKind::IntToInt, source, _))) = assignments.next() else {
+            return false;
+        };
+        let Some((out, Rvalue::Aggregate(AggregateKind::Adt(..), fields))) = assignments.next()
+        else {
+            return false;
+        };
+        source.place() == Some(*destination)
+            && out.as_local() == Some(RETURN_PLACE)
+            && fields.len() == 1
+            && fields.iter().next().and_then(|op| op.place()) == Some(*byte)
+            && assignments.next().is_none()
+    })
+}
+
+fn cheap_divisor(n: u128, powers_only: bool) -> bool {
+    (1..=u128::from(u32::MAX)).contains(&n) && (!powers_only || n.is_power_of_two())
 }
 
 // Treat expression and explicitly typed closure bodies alike. Leave blocks
@@ -437,14 +471,15 @@ fn simple_lane_mapper(
     tcx: TyCtxt<'_>,
     capture: Ty<'_>,
     divisors: [bool; 2],
-    guarded_avx2: bool,
+    powers_only: bool,
+    guarded: bool,
 ) -> bool {
     fn simple(
         expr: &hir::Expr<'_>,
         depth: u8,
         lanes: &[Option<hir::HirId>; 2],
         types: Option<&ty::TypeckResults<'_>>,
-        guarded_avx2: bool,
+        powers_only: bool,
     ) -> bool {
         use hir::BinOpKind::*;
         match expr.kind {
@@ -460,7 +495,7 @@ fn simple_lane_mapper(
                             matches!(
                                 lit.node,
                                 rustc_ast::LitKind::Int(n, _)
-                                    if cheap_divisor(n.get(), guarded_avx2)
+                                    if cheap_divisor(n.get(), powers_only)
                             )
                         }
                         hir::ExprKind::Path(hir::QPath::Resolved(_, path)) => {
@@ -474,8 +509,8 @@ fn simple_lane_mapper(
                     _ => false,
                 };
                 cheap
-                    && simple(lhs, depth - 1, lanes, types, guarded_avx2)
-                    && simple(rhs, depth - 1, lanes, types, guarded_avx2)
+                    && simple(lhs, depth - 1, lanes, types, powers_only)
+                    && simple(rhs, depth - 1, lanes, types, powers_only)
             }
             _ => false,
         }
@@ -498,8 +533,7 @@ fn simple_lane_mapper(
         }
     }
     // Guarded candidates need built-in arithmetic throughout the mapper.
-    let guarded = guarded_avx2 || matches!(tcx.sess.opts.optimize, OptLevel::More);
-    simple(mapper_result(body.value), 3, &lanes, guarded.then(|| tcx.typeck(mapper)), guarded_avx2)
+    simple(mapper_result(body.value), 3, &lanes, guarded.then(|| tcx.typeck(mapper)), powers_only)
 }
 
 // Unrolling a mapper that only forwards its inputs to a noinline function
