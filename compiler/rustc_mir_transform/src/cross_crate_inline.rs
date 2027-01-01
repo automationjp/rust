@@ -168,13 +168,12 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
             }
             // Non-leaves have separate, tighter budgets.
             if checker.calls != 0 {
-                if mir.basic_blocks.len() != 3 {
+                if mir.basic_blocks.len() != 3 || statements > GUARDED_CAST_COST {
                     return small_array_fold(tcx, mir, limit);
                 }
                 if checker.calls > 1
                     || !matches!(tcx.sess.opts.optimize, OptLevel::Aggressive)
                     || limit < GUARDED_CAST_COST
-                    || statements > GUARDED_CAST_COST
                 {
                     return false;
                 }
@@ -189,23 +188,32 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
 }
 
 // At -O3, allowing LLVM to see a short integer reduction can make a
-// downstream loop vectorizable. Restrict this non-leaf exception to targets
-// with masked vector arithmetic and a pair of small constant arrays.
+// downstream loop vectorizable. A guarded result needs masked arithmetic,
+// but a straight-line fold can also use AVX2.
 fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) -> bool {
     if body.arg_count != 1
-        || !(4..=8).contains(&body.basic_blocks.len())
+        || !(3..=8).contains(&body.basic_blocks.len())
         || !matches!(tcx.sess.opts.optimize, OptLevel::Aggressive)
         || tcx.sess.opts.cg.no_vectorize_loops
-        || !tcx.sess.rust_target_features.contains(&sym::avx512f)
-        || !matches!(body.local_decls[body.args_iter().next().unwrap()].ty.kind(), ty::Uint(_))
     {
         return false;
     }
-    let ty::Adt(result, args) = body.return_ty().kind() else { return false };
-    if !tcx.is_lang_item(result.did(), LangItem::Option)
-        || !matches!(args.type_at(0).kind(), ty::Uint(_))
-    {
-        return false;
+    let input = body.local_decls[body.args_iter().next().unwrap()].ty;
+    let straight = body.basic_blocks.len() == 3;
+    if straight {
+        if input != tcx.types.u32 || body.return_ty() != tcx.types.u32 || tcx.sess.overflow_checks()
+        {
+            return false;
+        }
+    } else {
+        let ty::Adt(result, args) = body.return_ty().kind() else { return false };
+        if !tcx.sess.rust_target_features.contains(&sym::avx512f)
+            || !matches!(input.kind(), ty::Uint(_))
+            || !tcx.is_lang_item(result.did(), LangItem::Option)
+            || !matches!(args.type_at(0).kind(), ty::Uint(_))
+        {
+            return false;
+        }
     }
 
     let mut budget = limit.min(24).saturating_sub(body.basic_blocks.len());
@@ -225,6 +233,7 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     if arrays == 2
                         || !matches!(elem.kind(), ty::Uint(_))
                         || !(2..=8).contains(&items.len())
+                        || (straight && (*elem != tcx.types.u32 || items.len() > 4))
                         || !items.iter().all(|v| matches!(v, Operand::Constant(_)))
                     {
                         return false;
@@ -259,6 +268,12 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     if folded
                         || did.krate != producer
                         || bb != next
+                        || (straight
+                            && (destination.as_local() != Some(RETURN_PLACE)
+                                || !matches!(
+                                    body[*target].terminator.kind,
+                                    TerminatorKind::Return
+                                )))
                         || iter.node.place() != Some(local)
                         || tcx.opt_item_name(did).is_none_or(|name| name.as_str() != "fold")
                     {
@@ -278,8 +293,17 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                         || !captures.iter().any(|ty| {
                             matches!(ty.kind(), ty::Closure(op, _) if op.krate == producer)
                         })
-                        || captures.iter().any(|ty| forwards_to_noinline(tcx, ty))
                     {
+                        return false;
+                    }
+                    if straight {
+                        let avx2 = rustc_span::Symbol::intern("avx2");
+                        if !tcx.sess.rust_target_features.contains(&avx2)
+                            || !captures.iter().any(|ty| simple_lane_mapper(tcx, ty))
+                        {
+                            return false;
+                        }
+                    } else if captures.iter().any(|ty| forwards_to_noinline(tcx, ty)) {
                         return false;
                     }
                     folded = true;
@@ -298,6 +322,28 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
         }
     }
     folded
+}
+
+// Avoid duplicating calls or expensive loop bodies hidden inside the mapper.
+fn simple_lane_mapper(tcx: TyCtxt<'_>, capture: ty::Ty<'_>) -> bool {
+    fn simple(expr: &hir::Expr<'_>, depth: u8) -> bool {
+        use hir::BinOpKind::*;
+        match expr.kind {
+            hir::ExprKind::Path(_) | hir::ExprKind::Lit(_) => true,
+            hir::ExprKind::Binary(op, lhs, rhs) if depth > 0 => {
+                matches!(op.node, Add | Sub | Mul | BitXor | BitAnd | BitOr | Shl | Shr)
+                    && simple(lhs, depth - 1)
+                    && simple(rhs, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    let ty::Closure(mapper, _) = capture.kind() else { return false };
+    mapper
+        .as_local()
+        .and_then(|id| tcx.hir_maybe_body_owned_by(id))
+        .is_some_and(|body| simple(body.value, 3))
 }
 
 // Unrolling a mapper that only forwards its inputs to a noinline function

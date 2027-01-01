@@ -105,3 +105,35 @@ pub fn prepared(x: u32) -> Option<u8> {
         .sum();
     Some((sum % 17) as u8)
 }
+
+pub fn lanes(x: u32) -> u32 {
+    [0u32, 4, 8, 12]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(shift, w)| ((x >> shift) & 15) * w)
+        .sum()
+}
+
+pub fn variable_divisor(x: u32) -> u32 {
+    [1u32, 10, 100, 1000]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(d, w)| (x / (d | (x & 1))) * w)
+        .sum()
+}
+
+pub fn long_lanes(x: u32) -> u32 {
+    [0u32, 4, 8, 12, 16]
+        .into_iter()
+        .zip([7, 5, 3, 1, 8])
+        .map(|(shift, w)| ((x >> shift) & 15) * w)
+        .sum()
+}
+
+pub fn forwarded_lanes(x: u32) -> u32 {
+    [1, 10, 100, 1000]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(d, w)| digit(x, d, w))
+        .sum()
+}

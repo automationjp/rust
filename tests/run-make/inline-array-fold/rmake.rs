@@ -3,12 +3,14 @@
 use run_make_support::rustc;
 
 fn main() {
-    for (feature, level, threshold, vectorize, expected) in [
-        ("+avx512f", "3", 100, true, true),
-        ("-avx512f", "3", 100, true, false),
-        ("+avx512f", "2", 100, true, false),
-        ("+avx512f", "3", 12, true, false),
-        ("+avx512f", "3", 100, false, false),
+    for (feature, level, threshold, vectorize, expected, lanes) in [
+        ("+avx512f", "3", 100, true, true, true),
+        ("+avx2,-avx512f", "3", 100, true, false, true),
+        ("-avx512f,-avx2", "3", 100, true, false, false),
+        ("+avx512f", "2", 100, true, false, false),
+        ("+avx512f", "3", 12, true, false, true),
+        ("+avx2", "3", 11, true, false, false),
+        ("+avx512f", "3", 100, false, false, false),
     ] {
         let mut lib = rustc();
         lib.input("weights.rs")
@@ -37,6 +39,10 @@ fn main() {
         assert_eq!(local("weighted"), expected, "{items}");
         assert_eq!(local("product"), expected, "{items}");
         assert_eq!(local("prepared"), expected, "{items}");
+        assert_eq!(local("lanes"), lanes, "{items}");
+        for name in ["variable_divisor", "long_lanes", "forwarded_lanes"] {
+            assert!(!local(name), "{name}\n{items}");
+        }
         for name in ["large", "opaque", "chained", "mapped_chain", "forwarded"] {
             assert!(!local(name), "{name}\n{items}");
         }

@@ -15,3 +15,12 @@ pub fn reductions(x: u32) -> (Option<u8>, Option<u8>, Option<u8>) {
 pub fn mappers(x: u32) -> (Option<u8>, Option<u8>) {
     (weights::forwarded(x), weights::prepared(x))
 }
+
+pub fn lanes(x: u32) -> (u32, u32, u32, u32) {
+    (
+        weights::lanes(x),
+        weights::variable_divisor(x),
+        weights::long_lanes(x),
+        weights::forwarded_lanes(x),
+    )
+}
