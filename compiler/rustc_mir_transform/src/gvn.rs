@@ -416,6 +416,7 @@ struct VnState<'body, 'a, 'tcx> {
     /// First and last SSA locals assigned each value, in visitation order.
     rev_locals: IndexVec<VnIndex, Option<(Local, Local)>>,
     /// An SSA local belongs to at most one list, so its index can carry the link.
+    /// Empty until two locals are assigned the same value number.
     next_local: IndexVec<Local, Option<Local>>,
     values: ValueSet<'a, 'tcx>,
     /// Values evaluated as constants if possible.
@@ -451,7 +452,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             is_coroutine: body.coroutine.is_some(),
             locals: IndexVec::from_elem(None, local_decls),
             rev_locals: IndexVec::with_capacity(num_values),
-            next_local: IndexVec::from_elem(None, local_decls),
+            next_local: IndexVec::new(),
             values: ValueSet::new(num_values),
             evaluated: IndexVec::with_capacity(num_values),
             ssa,
@@ -590,6 +591,9 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         self.locals[local] = Some(value);
         match &mut self.rev_locals[value] {
             Some((_, last)) => {
+                if self.next_local.is_empty() {
+                    self.next_local = IndexVec::from_elem(None, self.local_decls);
+                }
                 self.next_local[*last] = Some(local);
                 *last = local;
             }
@@ -2579,10 +2583,13 @@ impl<'tcx> VnState<'_, '_, 'tcx> {
     /// If there is a local which is assigned `index`, and its assignment strictly dominates `loc`,
     /// return it. If you used this local, add it to `reused_locals` to remove storage statements.
     fn try_as_local(&mut self, index: VnIndex, loc: Location) -> Option<Local> {
-        let (mut local, _) = self.rev_locals[index]?;
+        let (mut local, last) = self.rev_locals[index]?;
         loop {
             if self.ssa.assignment_dominates(self.dominators, local, loc) {
                 return Some(local);
+            }
+            if local == last {
+                return None;
             }
             local = self.next_local[local]?;
         }
