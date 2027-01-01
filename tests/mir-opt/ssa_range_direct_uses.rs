@@ -52,3 +52,35 @@ pub fn projection(x: (u8, u8)) -> u8 {
 pub fn single(x: bool, y: u8) -> u8 {
     if x { y } else { 0 }
 }
+
+// Call returns must still count as definitions without an assignment-order list.
+// CHECK-LABEL: fn call_result(
+// CHECK: [[X:_[0-9]+]] = move {{_[0-9]+}}() -> [return:
+// CHECK: switchInt(copy [[X]]) -> [1: [[RETURNED:bb[0-9]+]], 4:
+// CHECK: [[RETURNED]]: {
+// CHECK: _0 = const 1_u8;
+pub fn call_result(f: fn() -> u8) -> u8 {
+    let x = f();
+    match x {
+        1 => x,
+        4 => 11,
+        _ => 9,
+    }
+}
+
+// A store to an argument invalidates the range established by the switch.
+// CHECK-LABEL: fn reassigned(
+// CHECK: switchInt(copy _1) -> [1: [[WRITE:bb[0-9]+]], 4:
+// CHECK: [[WRITE]]: {
+// CHECK: _1 = move
+// CHECK: _0 = copy _1;
+pub fn reassigned(mut x: u8, y: u8) -> u8 {
+    match x {
+        1 => {
+            x = y;
+            x
+        }
+        4 => 11,
+        _ => 9,
+    }
+}

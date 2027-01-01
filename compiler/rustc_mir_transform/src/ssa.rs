@@ -46,7 +46,7 @@ impl SsaUses {
         body: &Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
     ) -> Self {
-        let visitor = SsaVisitor::collect(tcx, body, typing_env);
+        let visitor = SsaVisitor::collect(tcx, body, typing_env, None);
         Self { assignments: visitor.assignments, direct_uses: visitor.direct_uses }
     }
 
@@ -64,9 +64,8 @@ impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
         body: &'a Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
+        assignment_order: Option<&'a mut Vec<Local>>,
     ) -> Self {
-        let assignment_order = Vec::with_capacity(body.local_decls.len());
-
         let assignments = IndexVec::from_elem(Set1::Empty, &body.local_decls);
         let dominators = body.basic_blocks.dominators();
 
@@ -83,7 +82,9 @@ impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
 
         for local in body.args_iter() {
             visitor.assignments[local] = Set1::One(DefLocation::Argument);
-            visitor.assignment_order.push(local);
+            if let Some(order) = &mut visitor.assignment_order {
+                order.push(local);
+            }
         }
 
         // For SSA assignments, a RPO visit will see the assignment before it sees any use.
@@ -119,17 +120,17 @@ impl SsaLocals {
         body: &Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
     ) -> SsaLocals {
-        let mut visitor = SsaVisitor::collect(tcx, body, typing_env);
-        visitor
-            .assignment_order
-            .retain(|&local| matches!(visitor.assignments[local], Set1::One(_)));
-        debug!(?visitor.assignment_order);
+        let mut assignment_order = Vec::with_capacity(body.local_decls.len());
+        let SsaVisitor { assignments, direct_uses, borrowed_locals, .. } =
+            SsaVisitor::collect(tcx, body, typing_env, Some(&mut assignment_order));
+        assignment_order.retain(|&local| matches!(assignments[local], Set1::One(_)));
+        debug!(?assignment_order);
 
         let mut ssa = SsaLocals {
-            assignments: visitor.assignments,
-            assignment_order: visitor.assignment_order,
-            direct_uses: visitor.direct_uses,
-            borrowed_locals: visitor.borrowed_locals,
+            assignments,
+            assignment_order,
+            direct_uses,
+            borrowed_locals,
             // This is filled by `compute_copy_classes`.
             copy_classes: IndexVec::default(),
         };
@@ -241,7 +242,8 @@ struct SsaVisitor<'a, 'tcx> {
     body: &'a Body<'tcx>,
     dominators: &'a Dominators<BasicBlock>,
     assignments: IndexVec<Local, Set1<DefLocation>>,
-    assignment_order: Vec<Local>,
+    // Only SsaLocals needs the order of definitions to build copy classes.
+    assignment_order: Option<&'a mut Vec<Local>>,
     direct_uses: IndexVec<Local, u32>,
     // Track locals that are immutably borrowed, so we can check their type is `Freeze` later.
     borrowed_locals: DenseBitSet<Local>,
@@ -311,9 +313,11 @@ impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
             && let Some(local) = place.as_local()
         {
             self.assignments[local].insert(location);
-            if let Set1::One(_) = self.assignments[local] {
+            if let Some(order) = &mut self.assignment_order
+                && let Set1::One(_) = self.assignments[local]
+            {
                 // Only record if SSA-like, to avoid growing the vector needlessly.
-                self.assignment_order.push(local);
+                order.push(local);
             }
         } else if place.projection.first() == Some(&PlaceElem::Deref) {
             // Do not do anything for debuginfo.
