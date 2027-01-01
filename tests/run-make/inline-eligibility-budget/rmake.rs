@@ -22,6 +22,7 @@ fn main() {
 
         assert_eq!(body("passthrough").contains("identity("), threshold < 2, "{threshold}\n{mir}");
         assert!(body("terminal").contains("diverge("), "{threshold}\n{mir}");
+        assert!(body("prefix").contains("prefix_call("), "{threshold}\n{mir}");
         assert_eq!(body("tiny").contains("at_limit("), threshold < 3, "{threshold}\n{mir}");
         assert_eq!(body("large").contains("over_limit("), threshold < 4, "{threshold}\n{mir}");
         assert_eq!(body("many_blocks").contains("branches("), threshold < 10, "{threshold}\n{mir}");

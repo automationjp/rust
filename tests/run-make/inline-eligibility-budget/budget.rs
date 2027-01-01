@@ -52,3 +52,7 @@ fn stop() -> ! {
 pub fn diverge() -> ! {
     stop()
 }
+
+pub fn prefix_call(x: u32) -> u32 {
+    opaque(((x ^ 1) & 7) | 8)
+}

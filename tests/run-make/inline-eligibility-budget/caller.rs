@@ -35,3 +35,7 @@ pub fn passthrough(x: u32) -> u32 {
 pub fn terminal() -> ! {
     budget::diverge()
 }
+
+pub fn prefix(x: u32) -> u32 {
+    budget::prefix_call(x)
+}

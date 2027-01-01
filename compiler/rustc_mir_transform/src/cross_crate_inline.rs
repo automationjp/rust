@@ -165,6 +165,28 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     let mut checker = CostChecker { tcx, callee_body: mir, calls: 0, landing_pads: 0, resumes: 0 };
 
     for data in mir.basic_blocks.iter() {
+        // Closures only use the statement budget. Do not query types or
+        // intrinsic attributes to classify their drop and call terminators.
+        if !is_closure {
+            checker.check_terminator(&data.terminator);
+            if checker.resumes != 0 || checker.landing_pads != 0 {
+                return false;
+            }
+            // Non-leaves have separate, tighter budgets.
+            if checker.calls != 0 {
+                if checker.calls > 1 || !matches!(tcx.sess.opts.optimize, OptLevel::Aggressive) {
+                    return false;
+                }
+                // The array test charges the whole body, including this block.
+                if mir.basic_blocks.len() != 3 {
+                    return small_array_fold(tcx, mir, limit);
+                }
+                if limit < GUARDED_CAST_COST {
+                    return false;
+                }
+            }
+        }
+
         for statement in &data.statements {
             match statement.kind {
                 StatementKind::StorageAlloc(_)
@@ -178,26 +200,11 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
             }
         }
 
-        // Closures only use the statement budget. Do not query types or
-        // intrinsic attributes to classify their drop and call terminators.
-        if !is_closure {
-            checker.check_terminator(&data.terminator);
-            if checker.resumes != 0 || checker.landing_pads != 0 {
-                return false;
+        if checker.calls != 0 {
+            if statements > GUARDED_CAST_COST {
+                return small_array_fold(tcx, mir, limit);
             }
-            // Non-leaves have separate, tighter budgets.
-            if checker.calls != 0 {
-                if mir.basic_blocks.len() != 3 || statements > GUARDED_CAST_COST {
-                    return small_array_fold(tcx, mir, limit);
-                }
-                if checker.calls > 1
-                    || !matches!(tcx.sess.opts.optimize, OptLevel::Aggressive)
-                    || limit < GUARDED_CAST_COST
-                {
-                    return false;
-                }
-                limit = GUARDED_CAST_COST;
-            }
+            limit = GUARDED_CAST_COST;
         }
     }
 
@@ -212,7 +219,6 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
 fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) -> bool {
     if body.arg_count != 1
         || !(3..=8).contains(&body.basic_blocks.len())
-        || !matches!(tcx.sess.opts.optimize, OptLevel::Aggressive)
         || tcx.sess.opts.cg.no_vectorize_loops
     {
         return false;
