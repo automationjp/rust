@@ -510,14 +510,6 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     /// Create a new `Value::Address` distinct from all the others.
     #[instrument(level = "trace", skip(self), ret)]
     fn new_pointer(&mut self, place: Place<'tcx>, kind: AddressKind) -> Option<VnIndex> {
-        let pty = place.ty(self.local_decls, self.tcx).ty;
-        let ty = match kind {
-            AddressKind::Ref(bk) => {
-                Ty::new_ref(self.tcx, self.tcx.lifetimes.re_erased, pty, bk.to_mutbl_lossy())
-            }
-            AddressKind::Address(mutbl) => Ty::new_ptr(self.tcx, pty, mutbl.to_mutbl_lossy()),
-        };
-
         let mut projection = place.projection.iter();
         let base = if place.is_indirect_first_projection() {
             let base = self.locals[place.local]?;
@@ -534,6 +526,16 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         let projection =
             projection.map(|proj| proj.try_map(|index| self.locals[index], |ty| ty).ok_or(()));
         let projection = self.arena.try_alloc_from_iter(projection).ok()?;
+
+        // Non-SSA bases and indices cannot produce a value number. Avoid
+        // walking the place and interning its pointer type on those paths.
+        let pty = place.ty(self.local_decls, self.tcx).ty;
+        let ty = match kind {
+            AddressKind::Ref(bk) => {
+                Ty::new_ref(self.tcx, self.tcx.lifetimes.re_erased, pty, bk.to_mutbl_lossy())
+            }
+            AddressKind::Address(mutbl) => Ty::new_ptr(self.tcx, pty, mutbl.to_mutbl_lossy()),
+        };
 
         let index = self.insert_unique(ty, |provenance| Value::Address {
             base,
