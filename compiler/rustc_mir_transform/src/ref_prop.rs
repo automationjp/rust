@@ -156,11 +156,9 @@ fn compute_replacement<'tcx>(
     // Compute which locals have a single `StorageLive` statement ever.
     let storage_live = StorageLiveLocals::new(body, &always_live_locals);
 
-    // Compute `MaybeStorageDead` dataflow to check that we only replace when the pointee is
-    // definitely live.
-    let mut maybe_dead = MaybeStorageDead::new(Cow::Owned(always_live_locals))
-        .iterate_to_fixpoint(tcx, body, None)
-        .into_results_cursor(body);
+    // A reborrow or a local without storage markers needs no dataflow.
+    // Share one cursor once a replacement actually depends on liveness.
+    let mut maybe_dead = None;
 
     // Map for each local to the pointee.
     let mut targets = IndexVec::from_elem(Value::Unknown, &body.local_decls);
@@ -208,11 +206,16 @@ fn compute_replacement<'tcx>(
             // statements should not make it much harder for LLVM to optimize.
             storage_to_remove.insert(target.local);
             true
+        } else if always_live_locals.contains(target.local) {
+            true
         } else {
-            // This is a proper dereference. We can only allow it if `target` is live.
-            maybe_dead.seek_after_primary_effect(loc);
-            let maybe_dead = maybe_dead.get().contains(target.local);
-            !maybe_dead
+            let cursor = maybe_dead.get_or_insert_with(|| {
+                MaybeStorageDead::new(Cow::Borrowed(&always_live_locals))
+                    .iterate_to_fixpoint(tcx, body, None)
+                    .into_results_cursor(body)
+            });
+            cursor.seek_after_primary_effect(loc);
+            !cursor.get().contains(target.local)
         }
     };
 
