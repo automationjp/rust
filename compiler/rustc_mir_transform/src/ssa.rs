@@ -47,9 +47,6 @@ pub(super) struct SsaLocals {
     assignment_order: Vec<Local>,
     /// Copy equivalence classes between locals. See `copy_classes` for documentation.
     copy_classes: IndexVec<Local, Local>,
-    /// Number of "direct" uses of each local, i.e. uses that are not dereferences.
-    /// We ignore non-uses (Storage statements, debuginfo).
-    direct_uses: IndexVec<Local, u32>,
     /// Set of SSA locals that are immutably borrowed.
     borrowed_locals: BorrowedLocals,
 }
@@ -172,19 +169,21 @@ impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
 }
 
 impl SsaLocals {
+    /// Reference propagation also needs counts of direct uses outside
+    /// copy statements. Copy propagation needs only the classes themselves.
     pub(super) fn new<'tcx>(
         tcx: TyCtxt<'tcx>,
         body: &Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
+        mut direct_uses: Option<&mut IndexSlice<Local, u32>>,
     ) -> SsaLocals {
         let mut assignment_order = Vec::with_capacity(body.local_decls.len());
-        let mut direct_uses = IndexVec::from_elem(0, &body.local_decls);
         let SsaVisitor { assignments, borrowed_locals, .. } = SsaVisitor::collect(
             tcx,
             body,
             typing_env,
             Some(&mut assignment_order),
-            Some(&mut direct_uses),
+            direct_uses.as_deref_mut(),
         );
         assignment_order.retain(|&local| matches!(assignments[local], Set1::One(_)));
         debug!(?assignment_order);
@@ -192,30 +191,16 @@ impl SsaLocals {
         let mut ssa = SsaLocals {
             assignments,
             assignment_order,
-            direct_uses,
             borrowed_locals,
             // This is filled by `compute_copy_classes`.
             copy_classes: IndexVec::default(),
         };
-        compute_copy_classes(&mut ssa, body);
+        compute_copy_classes(&mut ssa, body, direct_uses);
         ssa
-    }
-
-    pub(super) fn num_locals(&self) -> usize {
-        self.assignments.len()
-    }
-
-    pub(super) fn locals(&self) -> impl Iterator<Item = Local> {
-        self.assignments.indices()
     }
 
     pub(super) fn is_ssa(&self, local: Local) -> bool {
         matches!(self.assignments[local], Set1::One(_))
-    }
-
-    /// Return the number of uses if a local that are not "Deref".
-    pub(super) fn num_direct_uses(&self, local: Local) -> u32 {
-        self.direct_uses[local]
     }
 
     pub(super) fn assignments<'a, 'tcx>(
@@ -381,9 +366,12 @@ impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
     }
 }
 
-#[instrument(level = "trace", skip(ssa, body))]
-fn compute_copy_classes(ssa: &mut SsaLocals, body: &Body<'_>) {
-    let mut direct_uses = std::mem::take(&mut ssa.direct_uses);
+#[instrument(level = "trace", skip(ssa, body, direct_uses))]
+fn compute_copy_classes(
+    ssa: &mut SsaLocals,
+    body: &Body<'_>,
+    mut direct_uses: Option<&mut IndexSlice<Local, u32>>,
+) {
     let mut copies = IndexVec::from_fn_n(|l| l, body.local_decls.len());
 
     for (local, rvalue, _) in ssa.assignments(body) {
@@ -432,7 +420,9 @@ fn compute_copy_classes(ssa: &mut SsaLocals, body: &Body<'_>) {
         } else {
             copies[local] = head;
         }
-        direct_uses[rhs] -= 1;
+        if let Some(uses) = &mut direct_uses {
+            uses[rhs] -= 1;
+        }
     }
 
     debug!(?copies);
@@ -445,7 +435,6 @@ fn compute_copy_classes(ssa: &mut SsaLocals, body: &Body<'_>) {
     }
     debug_assert_eq!(copies[RETURN_PLACE], RETURN_PLACE);
 
-    ssa.direct_uses = direct_uses;
     ssa.copy_classes = copies;
 }
 

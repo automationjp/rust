@@ -31,7 +31,7 @@ impl<'tcx> crate::MirPass<'tcx> for CopyProp {
         debug!(def_id = ?body.source.def_id());
 
         let typing_env = body.typing_env(tcx);
-        let ssa = SsaLocals::new(tcx, body, typing_env);
+        let ssa = SsaLocals::new(tcx, body, typing_env, None);
 
         debug!(borrowed_locals = ?ssa.borrowed_locals());
         debug!(copy_classes = ?ssa.copy_classes());

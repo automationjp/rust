@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cell::LazyCell;
 
 use rustc_data_structures::fx::FxHashSet;
-use rustc_index::IndexVec;
+use rustc_index::{IndexSlice, IndexVec};
 use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::mir::visit::*;
 use rustc_middle::mir::*;
@@ -152,9 +152,10 @@ fn move_to_copy_pointers<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) -> bool
 
 fn propagate_ssa<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) -> bool {
     let typing_env = body.typing_env(tcx);
-    let ssa = SsaLocals::new(tcx, body, typing_env);
+    let mut direct_uses = IndexVec::from_elem(0, &body.local_decls);
+    let ssa = SsaLocals::new(tcx, body, typing_env, Some(&mut direct_uses));
 
-    let Some(mut replacer) = compute_replacement(tcx, body, ssa) else {
+    let Some(mut replacer) = compute_replacement(tcx, body, ssa, &direct_uses) else {
         return false;
     };
     debug!(?replacer.targets);
@@ -180,11 +181,12 @@ enum Value<'tcx> {
 }
 
 /// For each local, save the place corresponding to `*local`.
-#[instrument(level = "trace", skip(tcx, body, ssa))]
+#[instrument(level = "trace", skip(tcx, body, ssa, direct_uses))]
 fn compute_replacement<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     ssa: SsaLocals,
+    direct_uses: &IndexSlice<Local, u32>,
 ) -> Option<Replacer<'tcx>> {
     let always_live_locals = LazyCell::new(|| always_storage_live_locals(body));
 
@@ -279,7 +281,9 @@ fn compute_replacement<'tcx>(
 
         // If this a mutable reference that we cannot fully replace, mark it as unknown.
         if needs_unique
-            && !replaceable.get_or_insert_with(|| fully_replaceable_locals(&ssa)).contains(local)
+            && !replaceable
+                .get_or_insert_with(|| fully_replaceable_locals(&ssa, direct_uses))
+                .contains(local)
         {
             debug!("not fully replaceable");
             continue;
@@ -415,12 +419,15 @@ fn compute_replacement<'tcx>(
 ///
 /// We consider a local to be replaceable iff it's only used in a `Deref` projection `*_local` or
 /// non-use position (like storage statements and debuginfo).
-fn fully_replaceable_locals(ssa: &SsaLocals) -> DenseBitSet<Local> {
-    let mut replaceable = DenseBitSet::new_empty(ssa.num_locals());
+fn fully_replaceable_locals(
+    ssa: &SsaLocals,
+    direct_uses: &IndexSlice<Local, u32>,
+) -> DenseBitSet<Local> {
+    let mut replaceable = DenseBitSet::new_empty(direct_uses.len());
 
     // First pass: for each local, whether its uses can be fully replaced.
-    for local in ssa.locals() {
-        if ssa.num_direct_uses(local) == 0 {
+    for (local, &count) in direct_uses.iter_enumerated() {
+        if count == 0 {
             replaceable.insert(local);
         }
     }
