@@ -278,6 +278,7 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                         || !captures.iter().any(|ty| {
                             matches!(ty.kind(), ty::Closure(op, _) if op.krate == producer)
                         })
+                        || captures.iter().any(|ty| forwards_to_noinline(tcx, ty))
                     {
                         return false;
                     }
@@ -297,6 +298,25 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
         }
     }
     folded
+}
+
+// Unrolling a mapper that only forwards its inputs to a noinline function
+// duplicates calls at each use site. Check the local closure's source without
+// recursively requesting optimized MIR. Keep arithmetic in arguments eligible.
+fn forwards_to_noinline(tcx: TyCtxt<'_>, capture: ty::Ty<'_>) -> bool {
+    let ty::Closure(mapper, _) = capture.kind() else { return false };
+    let Some(body) = mapper.as_local().and_then(|id| tcx.hir_maybe_body_owned_by(id)) else {
+        return false;
+    };
+    let expr = match body.value.kind {
+        hir::ExprKind::Block(block, _) if block.stmts.is_empty() => block.expr.unwrap_or(body.value),
+        _ => body.value,
+    };
+    let hir::ExprKind::Call(callee, args) = expr.kind else { return false };
+    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = callee.kind else { return false };
+    let hir::def::Res::Def(DefKind::Fn, did) = path.res else { return false };
+    args.iter().all(|arg| matches!(arg.kind, hir::ExprKind::Path(_)))
+        && matches!(tcx.codegen_fn_attrs(did).inline, InlineAttr::Never)
 }
 
 // Only expose a three-block checked unsigned conversion. The sole call must be

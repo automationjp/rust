@@ -11,3 +11,7 @@ pub fn controls(x: u32) -> (Option<u8>, Option<u8>) {
 pub fn reductions(x: u32) -> (Option<u8>, Option<u8>, Option<u8>) {
     (weights::product(x), weights::chained(x), weights::mapped_chain(x))
 }
+
+pub fn mappers(x: u32) -> (Option<u8>, Option<u8>) {
+    (weights::forwarded(x), weights::prepared(x))
+}

@@ -71,3 +71,37 @@ pub fn mapped_chain(x: u32) -> Option<u8> {
         .fold(0u32, |acc, (v, w)| v / (acc | w));
     Some((value % 17) as u8)
 }
+
+#[inline(never)]
+fn digit(x: u32, d: u32, w: u32) -> u32 {
+    x / d % 16 * w
+}
+
+pub fn forwarded(x: u32) -> Option<u8> {
+    if x > 65535 {
+        return None;
+    }
+    let sum: u32 = [4096, 256, 16, 1, 1024]
+        .into_iter()
+        .zip([7, 5, 3, 1, 6])
+        .map(|(d, w)| digit(x, d, w))
+        .sum();
+    Some((sum % 17) as u8)
+}
+
+#[inline(never)]
+fn add(x: u32, d: u32, w: u32) -> u32 {
+    x + d + w
+}
+
+pub fn prepared(x: u32) -> Option<u8> {
+    if x > 65535 {
+        return None;
+    }
+    let sum: u32 = [4096, 256, 16, 1]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(d, w)| add(x / d % 16, d, w))
+        .sum();
+    Some((sum % 17) as u8)
+}
