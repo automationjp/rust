@@ -121,7 +121,7 @@ use rustc_span::{DUMMY_SP, bug};
 use smallvec::SmallVec;
 use tracing::{debug, instrument, trace};
 
-use crate::ssa::{MaybeUninitializedLocals, SsaUses};
+use crate::ssa::{MaybeUninitializedLocals, SsaDefinitions};
 use crate::{PassPolicy, canonicalization};
 
 pub(super) struct GVN;
@@ -138,7 +138,7 @@ impl<'tcx> crate::MirPass<'tcx> for GVN {
         let typing_env = body.typing_env(tcx);
         // GVN only needs SSA membership and dominance. It builds its own
         // reverse mapping and never consumes copy classes or assignment order.
-        let ssa = SsaUses::new(tcx, body, typing_env);
+        let ssa = SsaDefinitions::new(tcx, body, typing_env);
         let cfg_cache = body.basic_blocks.cfg_cache();
         let dominators = cfg_cache.dominators(&body.basic_blocks);
 
@@ -402,7 +402,7 @@ struct VnState<'body, 'a, 'tcx> {
     /// - `Some(None)` are values for which computation has failed;
     /// - `Some(Some(op))` are successful computations.
     evaluated: IndexVec<VnIndex, Option<Option<&'a OpTy<'tcx>>>>,
-    ssa: &'body SsaUses,
+    ssa: &'body SsaDefinitions,
     dominators: &'a Dominators<BasicBlock>,
     reused_locals: DenseBitSet<Local>,
     arena: &'a DroplessArena,
@@ -413,7 +413,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
         body: &Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
-        ssa: &'body SsaUses,
+        ssa: &'body SsaDefinitions,
         dominators: &'a Dominators<BasicBlock>,
         local_decls: &'body LocalDecls<'tcx>,
         arena: &'a DroplessArena,

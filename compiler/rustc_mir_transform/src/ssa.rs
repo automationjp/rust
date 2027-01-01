@@ -46,8 +46,10 @@ impl SsaUses {
         body: &Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
     ) -> Self {
-        let visitor = SsaVisitor::collect(tcx, body, typing_env, None);
-        Self { assignments: visitor.assignments, direct_uses: visitor.direct_uses }
+        let mut direct_uses = IndexVec::from_elem(0, &body.local_decls);
+        let assignments =
+            SsaVisitor::collect(tcx, body, typing_env, None, Some(&mut direct_uses)).assignments;
+        Self { assignments, direct_uses }
     }
 
     pub(super) fn is_ssa(&self, local: Local) -> bool {
@@ -56,6 +58,26 @@ impl SsaUses {
 
     pub(super) fn num_direct_uses(&self, local: Local) -> u32 {
         self.direct_uses[local]
+    }
+}
+
+/// GVN only needs definitions, without counting uses or grouping copies.
+pub(super) struct SsaDefinitions {
+    assignments: IndexVec<Local, Set1<DefLocation>>,
+}
+
+impl SsaDefinitions {
+    pub(super) fn new<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        body: &Body<'tcx>,
+        typing_env: ty::TypingEnv<'tcx>,
+    ) -> Self {
+        let assignments = SsaVisitor::collect(tcx, body, typing_env, None, None).assignments;
+        Self { assignments }
+    }
+
+    pub(super) fn is_ssa(&self, local: Local) -> bool {
+        matches!(self.assignments[local], Set1::One(_))
     }
 
     #[inline]
@@ -75,11 +97,11 @@ impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
         body: &'a Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
         assignment_order: Option<&'a mut Vec<Local>>,
+        direct_uses: Option<&'a mut IndexSlice<Local, u32>>,
     ) -> Self {
         let assignments = IndexVec::from_elem(Set1::Empty, &body.local_decls);
         let dominators = body.basic_blocks.dominators();
 
-        let direct_uses = IndexVec::from_elem(0, &body.local_decls);
         let borrowed_locals = DenseBitSet::new_empty(body.local_decls.len());
         let mut visitor = SsaVisitor {
             body,
@@ -136,8 +158,14 @@ impl SsaLocals {
         typing_env: ty::TypingEnv<'tcx>,
     ) -> SsaLocals {
         let mut assignment_order = Vec::with_capacity(body.local_decls.len());
-        let SsaVisitor { assignments, direct_uses, borrowed_locals, .. } =
-            SsaVisitor::collect(tcx, body, typing_env, Some(&mut assignment_order));
+        let mut direct_uses = IndexVec::from_elem(0, &body.local_decls);
+        let SsaVisitor { assignments, borrowed_locals, .. } = SsaVisitor::collect(
+            tcx,
+            body,
+            typing_env,
+            Some(&mut assignment_order),
+            Some(&mut direct_uses),
+        );
         assignment_order.retain(|&local| matches!(assignments[local], Set1::One(_)));
         debug!(?assignment_order);
 
@@ -246,7 +274,7 @@ struct SsaVisitor<'a, 'tcx> {
     assignments: IndexVec<Local, Set1<DefLocation>>,
     // Only SsaLocals needs the order of definitions to build copy classes.
     assignment_order: Option<&'a mut Vec<Local>>,
-    direct_uses: IndexVec<Local, u32>,
+    direct_uses: Option<&'a mut IndexSlice<Local, u32>>,
     // Track locals that are immutably borrowed, so we can check their type is `Freeze` later.
     borrowed_locals: DenseBitSet<Local>,
 }
@@ -280,16 +308,12 @@ impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
             | PlaceContext::MutatingUse(_) => {
                 self.assignments[local] = Set1::Many;
             }
-            // Immutable borrows are ok, but we need to delay a check that the type is `Freeze`.
-            PlaceContext::NonMutatingUse(
-                NonMutatingUseContext::SharedBorrow | NonMutatingUseContext::FakeBorrow,
-            ) => {
-                self.check_dominates(local, loc);
-                self.direct_uses[local] += 1;
-            }
+            // Shared borrows are checked for Freeze after the traversal.
             PlaceContext::NonMutatingUse(_) => {
                 self.check_dominates(local, loc);
-                self.direct_uses[local] += 1;
+                if let Some(uses) = &mut self.direct_uses {
+                    uses[local] += 1;
+                }
             }
             PlaceContext::NonUse(_) => {}
         }
