@@ -1466,6 +1466,34 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             return None;
         }
 
+        // Repeated operands can be recognized by value number alone.
+        // Avoid a layout query and constant evaluation in these cases.
+        if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+            && (lhs_ty.is_integral() || lhs_ty.is_bool())
+        {
+            if lhs == rhs && op != BinOp::BitXor {
+                return Some(lhs);
+            }
+            for (nested, other) in [(lhs, rhs), (rhs, lhs)] {
+                let Value::BinaryOp(inner, x, y) = self.get(nested) else { continue };
+                if other != x && other != y {
+                    continue;
+                }
+                match (op, inner) {
+                    // (x & y) & x and (x | y) | x reuse the inner value.
+                    (BinOp::BitAnd, BinOp::BitAnd) | (BinOp::BitOr, BinOp::BitOr) => {
+                        return Some(nested);
+                    }
+                    // Absorption: (x & y) | x and (x | y) & x both equal x.
+                    (BinOp::BitOr, BinOp::BitAnd) | (BinOp::BitAnd, BinOp::BitOr) => {
+                        return Some(other);
+                    }
+                    (BinOp::BitXor, BinOp::BitXor) => return Some(if other == x { y } else { x }),
+                    _ => {}
+                }
+            }
+        }
+
         let layout = self.ecx.layout_of(lhs_ty).ok()?;
 
         let mut as_bits = |value: VnIndex| {
