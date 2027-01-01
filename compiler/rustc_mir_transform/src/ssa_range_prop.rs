@@ -278,6 +278,22 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             let range = WrappingRange { start: range.start & max, end: range.end & max };
             return Some((input, range, false));
         }
+        if let Rvalue::UnaryOp(UnOp::Not, operand) = rhs {
+            let input = operand.place()?;
+            let range = self.get_range(&input, location)?;
+            let ty::Uint(uint) = self.local_decls[input.as_local()?].ty.kind() else {
+                return None;
+            };
+            if range.start > range.end {
+                return None;
+            }
+            // Unsigned complement reverses order within the operand width.
+            let width =
+                uint.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+            let max = rustc_abi::Size::from_bits(width).unsigned_int_max();
+            let range = WrappingRange { start: max ^ range.end, end: max ^ range.start };
+            return Some((input, range, false));
+        }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };
         if !self.ranges.is_empty()
             && matches!(
