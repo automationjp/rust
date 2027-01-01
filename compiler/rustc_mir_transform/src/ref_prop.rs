@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::LazyCell;
 
 use rustc_data_structures::fx::FxHashSet;
 use rustc_index::IndexVec;
@@ -151,10 +152,10 @@ fn compute_replacement<'tcx>(
     body: &Body<'tcx>,
     ssa: SsaLocals,
 ) -> Replacer<'tcx> {
-    let always_live_locals = always_storage_live_locals(body);
+    let always_live_locals = LazyCell::new(|| always_storage_live_locals(body));
 
-    // Compute which locals have a single `StorageLive` statement ever.
-    let storage_live = StorageLiveLocals::new(body, &always_live_locals);
+    // Only direct borrows of locals with storage markers need a count.
+    let mut storage_live = None;
 
     // A reborrow or a local without storage markers needs no dataflow.
     // Share one cursor once a replacement actually depends on liveness.
@@ -189,15 +190,18 @@ fn compute_replacement<'tcx>(
     // - DEF does not dominate SL. Then there is a `START_BLOCK -> SL` path not including DEF.
     //   But we can extend this path to USE, meaning there is also a `START_BLOCK -> USE` path not
     //   including DEF. This violates the DEF dominates USE condition, and so is impossible.
-    let is_constant_place = |place: Place<'_>| {
+    let mut is_constant_place = |place: Place<'_>| {
         // We only allow `Deref` as the first projection, to avoid surprises.
         if let Some((&PlaceElem::Deref, rest)) = place.projection.split_first() {
             // `place == (*some_local).xxx`, it is constant only if `some_local` is constant.
             // We approximate constness using SSAness.
             ssa.is_ssa(place.local) && rest.iter().all(PlaceElem::is_stable_offset)
         } else {
-            storage_live.has_single_storage(place.local)
-                && place.projection[..].iter().all(PlaceElem::is_stable_offset)
+            place.projection[..].iter().all(PlaceElem::is_stable_offset)
+                && (always_live_locals.contains(place.local)
+                    || storage_live
+                        .get_or_insert_with(|| StorageLiveLocals::new(body, &always_live_locals))
+                        .has_single_storage(place.local))
         }
     };
 
