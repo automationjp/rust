@@ -412,6 +412,20 @@ fn offset_range(
             let tag = |v| if op == BinOp::BitOr { v | n } else { v ^ n };
             Some(WrappingRange { start: tag(start), end: tag(end) })
         }
+        BinOp::BitOr | BinOp::BitXor => {
+            // The operand changes a variable bit, so the endpoints are not
+            // necessarily extrema. Bound all possible suffixes instead.
+            let variable = variable_bits(start, end);
+            let prefix = start & !variable;
+            let first = if op == BinOp::BitOr {
+                // OR cannot decrease the input and sets every bit of n.
+                (prefix | n).max(start)
+            } else {
+                (prefix ^ n) & !variable
+            };
+            let last = first | variable;
+            (first != 0 || last != max).then_some(WrappingRange { start: first, end: last })
+        }
         // A fixed stride preserves order only if no input can wrap.
         BinOp::Mul => {
             let last = end.checked_mul(n)?;
