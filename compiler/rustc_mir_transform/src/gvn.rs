@@ -417,13 +417,11 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         local_decls: &'body LocalDecls<'tcx>,
         arena: &'a DroplessArena,
     ) -> Self {
-        // Compute a rough estimate of the number of values in the body from the number of
-        // statements. This is meant to reduce the number of allocations, but it's all right if
-        // we miss the exact amount. We estimate based on 2 values per statement (one in LHS and
-        // one in RHS) and 4 values per terminator (for call operands).
-        let num_values =
-            2 * body.basic_blocks.iter().map(|bbdata| bbdata.statements.len()).sum::<usize>()
-                + 4 * body.basic_blocks.len();
+        // Budget a value per local, an extra value per block for projections or
+        // terminator operands, and two constants for small bodies. Storage markers
+        // and other non-defining statements should not inflate all the tables.
+        // Bodies with many distinct intermediate values can still grow them.
+        let num_values = local_decls.len() + body.basic_blocks.len() + 2;
         VnState {
             tcx,
             ecx: InterpCx::new(tcx, DUMMY_SP, typing_env, DummyMachine),
