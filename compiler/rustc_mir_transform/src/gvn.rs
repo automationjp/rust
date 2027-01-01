@@ -175,7 +175,9 @@ impl<'tcx> crate::MirPass<'tcx> for GVN {
                 maybe_uninit,
             };
 
-            for (bb, data) in traversal::reachable(body) {
+            // The checker only accumulates a set over reachable blocks. The
+            // fixpoint is already complete, so reuse the order cached above.
+            for (bb, data) in traversal::reverse_postorder(body) {
                 storage_checker.visit_basic_block_data(bb, data);
             }
 
