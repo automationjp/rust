@@ -17,6 +17,27 @@ use rustc_mir_dataflow::Analysis;
 use rustc_span::bug;
 use tracing::{debug, instrument, trace};
 
+/// Materialize the set only when a local's address is observed. The three
+/// SSA collectors use the same visitor, including when no borrow is found.
+#[derive(Debug, Default)]
+pub(super) struct BorrowedLocals(Option<DenseBitSet<Local>>);
+
+impl BorrowedLocals {
+    #[inline]
+    fn insert(&mut self, local: Local, num_locals: usize) {
+        self.0.get_or_insert_with(|| DenseBitSet::new_empty(num_locals)).insert(local);
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Local> {
+        self.0.iter().flat_map(|set| set.iter())
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, local: Local) -> bool {
+        self.0.as_ref().is_some_and(|set| set.contains(local))
+    }
+}
+
 pub(super) struct SsaLocals {
     /// Assignments to each local. This defines whether the local is SSA.
     assignments: IndexVec<Local, Set1<DefLocation>>,
@@ -30,7 +51,7 @@ pub(super) struct SsaLocals {
     /// We ignore non-uses (Storage statements, debuginfo).
     direct_uses: IndexVec<Local, u32>,
     /// Set of SSA locals that are immutably borrowed.
-    borrowed_locals: DenseBitSet<Local>,
+    borrowed_locals: BorrowedLocals,
 }
 
 /// SSA status and direct use counts before copy-class elision. Range
@@ -102,14 +123,13 @@ impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
         let assignments = IndexVec::from_elem(Set1::Empty, &body.local_decls);
         let dominators = body.basic_blocks.dominators();
 
-        let borrowed_locals = DenseBitSet::new_empty(body.local_decls.len());
         let mut visitor = SsaVisitor {
             body,
             assignments,
             assignment_order,
             dominators,
             direct_uses,
-            borrowed_locals,
+            borrowed_locals: BorrowedLocals::default(),
         };
 
         for local in body.args_iter() {
@@ -236,7 +256,7 @@ impl SsaLocals {
 
     /// Set of SSA locals that are immutably borrowed.
     #[inline]
-    pub(super) fn borrowed_locals(&self) -> &DenseBitSet<Local> {
+    pub(super) fn borrowed_locals(&self) -> &BorrowedLocals {
         &self.borrowed_locals
     }
 
@@ -276,7 +296,7 @@ struct SsaVisitor<'a, 'tcx> {
     assignment_order: Option<&'a mut Vec<Local>>,
     direct_uses: Option<&'a mut IndexSlice<Local, u32>>,
     // Track locals that are immutably borrowed, so we can check their type is `Freeze` later.
-    borrowed_locals: DenseBitSet<Local>,
+    borrowed_locals: BorrowedLocals,
 }
 
 impl SsaVisitor<'_, '_> {
@@ -298,7 +318,7 @@ impl SsaVisitor<'_, '_> {
 impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
     fn visit_local(&mut self, local: Local, ctxt: PlaceContext, loc: Location) {
         if ctxt.may_observe_address() {
-            self.borrowed_locals.insert(local);
+            self.borrowed_locals.insert(local, self.body.local_decls.len());
         }
         match ctxt {
             PlaceContext::MutatingUse(MutatingUseContext::Projection)
@@ -521,4 +541,22 @@ impl<'tcx> Analysis<'tcx> for MaybeUninitializedLocals {
             }
         });
     }
+}
+
+#[test]
+fn borrowed_locals_across_words() {
+    let mut set = BorrowedLocals::default();
+    let low = Local::from_usize(0);
+    let high = Local::from_usize(128);
+
+    assert!(!set.contains(high));
+    assert_eq!(set.iter().count(), 0);
+    assert!(set.0.is_none());
+
+    set.insert(high, 129);
+    set.insert(low, 129);
+    set.insert(high, 129);
+    assert!(set.contains(high));
+    assert!(!set.contains(Local::from_usize(64)));
+    assert_eq!(set.iter().collect::<Vec<_>>(), [low, high]);
 }
