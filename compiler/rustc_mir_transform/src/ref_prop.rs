@@ -122,7 +122,9 @@ fn propagate_ssa<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) -> bool {
     let typing_env = body.typing_env(tcx);
     let ssa = SsaLocals::new(tcx, body, typing_env);
 
-    let mut replacer = compute_replacement(tcx, body, ssa);
+    let Some(mut replacer) = compute_replacement(tcx, body, ssa) else {
+        return false;
+    };
     debug!(?replacer.targets);
     debug!(?replacer.allowed_replacements);
     debug!(?replacer.storage_to_remove);
@@ -151,7 +153,7 @@ fn compute_replacement<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     ssa: SsaLocals,
-) -> Replacer<'tcx> {
+) -> Option<Replacer<'tcx>> {
     let always_live_locals = LazyCell::new(|| always_storage_live_locals(body));
 
     // Only direct borrows of locals with storage markers need a count.
@@ -294,6 +296,13 @@ fn compute_replacement<'tcx>(
 
     debug!(?targets);
 
+    // Without a known target neither the finder nor the rewrite visitor
+    // can change the body, including debug references and storage markers.
+    if targets.iter().all(|target| matches!(target, Value::Unknown)) {
+        debug_assert!(storage_to_remove.is_empty());
+        return None;
+    }
+
     let mut finder =
         ReplacementFinder { targets, can_perform_opt, allowed_replacements: FxHashSet::default() };
     let reachable_blocks = traversal::reachable_as_bitset(body);
@@ -305,14 +314,14 @@ fn compute_replacement<'tcx>(
     }
 
     let allowed_replacements = finder.allowed_replacements;
-    return Replacer {
+    return Some(Replacer {
         tcx,
         targets: finder.targets,
         remap_var_debug_infos: IndexVec::from_elem(None, body.local_decls()),
         storage_to_remove,
         allowed_replacements,
         any_replacement: false,
-    };
+    });
 
     struct ReplacementFinder<'tcx, F> {
         targets: IndexVec<Local, Value<'tcx>>,
