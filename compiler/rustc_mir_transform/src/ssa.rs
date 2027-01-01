@@ -33,18 +33,75 @@ pub(super) struct SsaLocals {
     borrowed_locals: DenseBitSet<Local>,
 }
 
-impl SsaLocals {
+/// SSA status and direct use counts before copy-class elision. Range
+/// propagation rewrites operands in copy assignments too, so they count.
+pub(super) struct SsaUses {
+    assignments: IndexVec<Local, Set1<DefLocation>>,
+    direct_uses: IndexVec<Local, u32>,
+}
+
+impl SsaUses {
     pub(super) fn new<'tcx>(
         tcx: TyCtxt<'tcx>,
         body: &Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
-    ) -> SsaLocals {
-        let assignment_order = Vec::with_capacity(body.local_decls.len());
+    ) -> Self {
+        let mut direct_uses = IndexVec::from_elem(0, &body.local_decls);
+        let assignments =
+            SsaVisitor::collect(tcx, body, typing_env, None, Some(&mut direct_uses)).assignments;
+        Self { assignments, direct_uses }
+    }
 
+    pub(super) fn is_ssa(&self, local: Local) -> bool {
+        matches!(self.assignments[local], Set1::One(_))
+    }
+
+    pub(super) fn num_direct_uses(&self, local: Local) -> u32 {
+        self.direct_uses[local]
+    }
+}
+
+/// GVN only needs definitions, without counting uses or grouping copies.
+pub(super) struct SsaDefinitions {
+    assignments: IndexVec<Local, Set1<DefLocation>>,
+}
+
+impl SsaDefinitions {
+    pub(super) fn new<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        body: &Body<'tcx>,
+        typing_env: ty::TypingEnv<'tcx>,
+    ) -> Self {
+        let assignments = SsaVisitor::collect(tcx, body, typing_env, None, None).assignments;
+        Self { assignments }
+    }
+
+    pub(super) fn is_ssa(&self, local: Local) -> bool {
+        matches!(self.assignments[local], Set1::One(_))
+    }
+
+    #[inline]
+    pub(super) fn assignment_dominates(
+        &self,
+        dominators: &Dominators<BasicBlock>,
+        local: Local,
+        location: Location,
+    ) -> bool {
+        matches!(self.assignments[local], Set1::One(def) if def.dominates(location, dominators))
+    }
+}
+
+impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
+    fn collect(
+        tcx: TyCtxt<'tcx>,
+        body: &'a Body<'tcx>,
+        typing_env: ty::TypingEnv<'tcx>,
+        assignment_order: Option<&'a mut Vec<Local>>,
+        direct_uses: Option<&'a mut IndexSlice<Local, u32>>,
+    ) -> Self {
         let assignments = IndexVec::from_elem(Set1::Empty, &body.local_decls);
         let dominators = body.basic_blocks.dominators();
 
-        let direct_uses = IndexVec::from_elem(0, &body.local_decls);
         let borrowed_locals = DenseBitSet::new_empty(body.local_decls.len());
         let mut visitor = SsaVisitor {
             body,
@@ -57,7 +114,9 @@ impl SsaLocals {
 
         for local in body.args_iter() {
             visitor.assignments[local] = Set1::One(DefLocation::Argument);
-            visitor.assignment_order.push(local);
+            if let Some(order) = &mut visitor.assignment_order {
+                order.push(local);
+            }
         }
 
         // For SSA assignments, a RPO visit will see the assignment before it sees any use.
@@ -75,7 +134,12 @@ impl SsaLocals {
         // have already been marked as non-SSA.
         debug!(?visitor.borrowed_locals);
         for local in visitor.borrowed_locals.iter() {
-            if !body.local_decls[local].ty.is_freeze(tcx, typing_env) {
+            // Raw and mutable borrows, for example, already rule out SSA.
+            // Keep the address-observed bit for copy classes, but avoid a
+            // type query that could only set the same state again.
+            if !matches!(visitor.assignments[local], Set1::Many)
+                && !body.local_decls[local].ty.is_freeze(tcx, typing_env)
+            {
                 visitor.assignments[local] = Set1::Many;
             }
         }
@@ -84,15 +148,32 @@ impl SsaLocals {
         debug!(?visitor.direct_uses);
 
         visitor
-            .assignment_order
-            .retain(|&local| matches!(visitor.assignments[local], Set1::One(_)));
-        debug!(?visitor.assignment_order);
+    }
+}
+
+impl SsaLocals {
+    pub(super) fn new<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        body: &Body<'tcx>,
+        typing_env: ty::TypingEnv<'tcx>,
+    ) -> SsaLocals {
+        let mut assignment_order = Vec::with_capacity(body.local_decls.len());
+        let mut direct_uses = IndexVec::from_elem(0, &body.local_decls);
+        let SsaVisitor { assignments, borrowed_locals, .. } = SsaVisitor::collect(
+            tcx,
+            body,
+            typing_env,
+            Some(&mut assignment_order),
+            Some(&mut direct_uses),
+        );
+        assignment_order.retain(|&local| matches!(assignments[local], Set1::One(_)));
+        debug!(?assignment_order);
 
         let mut ssa = SsaLocals {
-            assignments: visitor.assignments,
-            assignment_order: visitor.assignment_order,
-            direct_uses: visitor.direct_uses,
-            borrowed_locals: visitor.borrowed_locals,
+            assignments,
+            assignment_order,
+            direct_uses,
+            borrowed_locals,
             // This is filled by `compute_copy_classes`.
             copy_classes: IndexVec::default(),
         };
@@ -115,19 +196,6 @@ impl SsaLocals {
     /// Return the number of uses if a local that are not "Deref".
     pub(super) fn num_direct_uses(&self, local: Local) -> u32 {
         self.direct_uses[local]
-    }
-
-    #[inline]
-    pub(super) fn assignment_dominates(
-        &self,
-        dominators: &Dominators<BasicBlock>,
-        local: Local,
-        location: Location,
-    ) -> bool {
-        match self.assignments[local] {
-            Set1::One(def) => def.dominates(location, dominators),
-            _ => false,
-        }
     }
 
     pub(super) fn assignments<'a, 'tcx>(
@@ -204,8 +272,9 @@ struct SsaVisitor<'a, 'tcx> {
     body: &'a Body<'tcx>,
     dominators: &'a Dominators<BasicBlock>,
     assignments: IndexVec<Local, Set1<DefLocation>>,
-    assignment_order: Vec<Local>,
-    direct_uses: IndexVec<Local, u32>,
+    // Only SsaLocals needs the order of definitions to build copy classes.
+    assignment_order: Option<&'a mut Vec<Local>>,
+    direct_uses: Option<&'a mut IndexSlice<Local, u32>>,
     // Track locals that are immutably borrowed, so we can check their type is `Freeze` later.
     borrowed_locals: DenseBitSet<Local>,
 }
@@ -239,16 +308,12 @@ impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
             | PlaceContext::MutatingUse(_) => {
                 self.assignments[local] = Set1::Many;
             }
-            // Immutable borrows are ok, but we need to delay a check that the type is `Freeze`.
-            PlaceContext::NonMutatingUse(
-                NonMutatingUseContext::SharedBorrow | NonMutatingUseContext::FakeBorrow,
-            ) => {
-                self.check_dominates(local, loc);
-                self.direct_uses[local] += 1;
-            }
+            // Shared borrows are checked for Freeze after the traversal.
             PlaceContext::NonMutatingUse(_) => {
                 self.check_dominates(local, loc);
-                self.direct_uses[local] += 1;
+                if let Some(uses) = &mut self.direct_uses {
+                    uses[local] += 1;
+                }
             }
             PlaceContext::NonUse(_) => {}
         }
@@ -274,9 +339,11 @@ impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
             && let Some(local) = place.as_local()
         {
             self.assignments[local].insert(location);
-            if let Set1::One(_) = self.assignments[local] {
+            if let Some(order) = &mut self.assignment_order
+                && let Set1::One(_) = self.assignments[local]
+            {
                 // Only record if SSA-like, to avoid growing the vector needlessly.
-                self.assignment_order.push(local);
+                order.push(local);
             }
         } else if place.projection.first() == Some(&PlaceElem::Deref) {
             // Do not do anything for debuginfo.

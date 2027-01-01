@@ -5,7 +5,7 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::LocalDefId;
 use rustc_middle::mir::*;
 use rustc_middle::query::Providers;
-use rustc_middle::ty::{self, TyCtxt};
+use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_session::config::{InliningThreshold, OptLevel};
 use rustc_span::{bug, sym};
 
@@ -71,9 +71,8 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
         // FIXME(f16,f128): inline on affected targets to avoid codegen for
         // unused functions when building `core`. Inspect the existing type
         // lists directly, including signatures longer than eight types.
-        let unreliable = |ty| {
-            (!reliable_f16 && ty == tcx.types.f16) || (!reliable_f128 && ty == tcx.types.f128)
-        };
+        let unreliable =
+            |ty| (!reliable_f16 && ty == tcx.types.f16) || (!reliable_f128 && ty == tcx.types.f128);
         let needs_inline = if is_closure {
             let closure_ty = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
             match closure_ty.kind() {
@@ -142,10 +141,51 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     if statements > limit {
         return false;
     }
+
+    // Storage markers and nops are free. If even the raw lengths fit, the
+    // closure cannot overflow its budget and we never need to classify them.
+    if is_closure
+        && mir
+            .basic_blocks
+            .iter()
+            .try_fold(limit - statements, |left, block| left.checked_sub(block.statements.len()))
+            .is_some()
+    {
+        return true;
+    }
+
+    if statements == 1
+        && mir[START_BLOCK].statements.len() < limit
+        && matches!(mir[START_BLOCK].terminator.kind, TerminatorKind::Return)
+    {
+        return true;
+    }
     const GUARDED_CAST_COST: usize = 5;
     let mut checker = CostChecker { tcx, callee_body: mir, calls: 0, landing_pads: 0, resumes: 0 };
 
     for data in mir.basic_blocks.iter() {
+        // Closures only use the statement budget. Do not query types or
+        // intrinsic attributes to classify their drop and call terminators.
+        if !is_closure {
+            checker.check_terminator(&data.terminator);
+            if checker.resumes != 0 || checker.landing_pads != 0 {
+                return false;
+            }
+            // Non-leaves have separate, tighter budgets.
+            if checker.calls != 0 {
+                if checker.calls > 1 || !matches!(tcx.sess.opts.optimize, OptLevel::Aggressive) {
+                    return false;
+                }
+                // The array test charges the whole body, including this block.
+                if mir.basic_blocks.len() != 3 {
+                    return small_array_fold(tcx, mir, limit);
+                }
+                if limit < GUARDED_CAST_COST {
+                    return false;
+                }
+            }
+        }
+
         for statement in &data.statements {
             match statement.kind {
                 StatementKind::StorageAlloc(_)
@@ -159,32 +199,316 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
             }
         }
 
-        // Closures only use the statement budget. Do not query types or
-        // intrinsic attributes to classify their drop and call terminators.
-        if !is_closure {
-            checker.check_terminator(&data.terminator);
-            if checker.resumes != 0 || checker.landing_pads != 0 {
-                return false;
+        if checker.calls != 0 {
+            if statements > GUARDED_CAST_COST {
+                return small_array_fold(tcx, mir, limit);
             }
-            // Once a call rules out a leaf, only a guarded cast can qualify.
-            // Stop as soon as its exact cost becomes unreachable.
-            if checker.calls != 0 {
-                if checker.calls > 1
-                    || mir.basic_blocks.len() != 3
-                    || !matches!(tcx.sess.opts.optimize, OptLevel::Aggressive)
-                    || limit < GUARDED_CAST_COST
-                    || statements > GUARDED_CAST_COST
-                {
-                    return false;
-                }
-                limit = GUARDED_CAST_COST;
-            }
+            limit = GUARDED_CAST_COST;
         }
     }
 
     is_closure
         || checker.calls == 0
         || (statements == GUARDED_CAST_COST && guarded_cast_limit(tcx, mir).is_some())
+}
+
+// At -O3, allowing LLVM to see a short integer reduction can make a
+// downstream loop vectorizable. Without masked arithmetic, restrict guarded
+// folds to short reductions whose division can become a shift or mask.
+fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) -> bool {
+    if body.arg_count != 1
+        || !(3..=8).contains(&body.basic_blocks.len())
+        || tcx.sess.opts.cg.no_vectorize_loops
+    {
+        return false;
+    }
+    let input = body.local_decls[body.args_iter().next().unwrap()].ty;
+    let straight = body.basic_blocks.len() == 3;
+    let guarded_avx2 = !straight && !tcx.sess.rust_target_features.contains(&sym::avx512f);
+    let narrow = straight || guarded_avx2;
+    if straight {
+        if input != tcx.types.u32 || body.return_ty() != tcx.types.u32 || tcx.sess.overflow_checks()
+        {
+            return false;
+        }
+    } else {
+        let ty::Adt(result, args) = body.return_ty().kind() else { return false };
+        if !matches!(input.kind(), ty::Uint(_))
+            || !tcx.is_lang_item(result.did(), LangItem::Option)
+            || !matches!(args.type_at(0).kind(), ty::Uint(_))
+        {
+            return false;
+        }
+        if guarded_avx2
+            && (input != tcx.types.u32
+                || args.type_at(0) != tcx.types.u8
+                || tcx.sess.overflow_checks()
+                || body.basic_blocks.len() != 6
+                || !matches!(body[START_BLOCK].terminator.kind, TerminatorKind::SwitchInt { .. }))
+        {
+            return false;
+        }
+    }
+
+    let mut budget = limit.min(24).saturating_sub(body.basic_blocks.len());
+    let mut lengths = [0; 2];
+    let mut first_iter = None;
+    let mut divisors = [false; 2];
+    let mut second = None;
+    let mut arrays = 0;
+    let mut zip = None;
+    let mut folded = false;
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        for stmt in &data.statements {
+            match &stmt.kind {
+                StatementKind::StorageAlloc(_)
+                | StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop => continue,
+                StatementKind::Assign((
+                    dest,
+                    Rvalue::Aggregate(AggregateKind::Array(elem), items),
+                )) => {
+                    if arrays == 2
+                        || !matches!(elem.kind(), ty::Uint(_))
+                        || !(2..=8).contains(&items.len())
+                        || (narrow && (*elem != tcx.types.u32 || items.len() > 4))
+                        || !items.iter().all(|v| matches!(v, Operand::Constant(_)))
+                    {
+                        return false;
+                    }
+                    if narrow {
+                        divisors[arrays] = items.iter().all(|op| {
+                            unsigned_bits(op).is_some_and(|x| cheap_divisor(x, guarded_avx2))
+                        });
+                        if arrays == 0 {
+                            first_iter = Some(*dest);
+                        }
+                    }
+                    lengths[arrays] = items.len();
+                    arrays += 1;
+                    if arrays == 2 {
+                        second = Some(*dest);
+                    }
+                }
+                // Follow the first array through IntoIter's transmute and wrappers.
+                StatementKind::Assign((dest, rhs)) if narrow && arrays == 1 && divisors[0] => {
+                    let source = match rhs {
+                        Rvalue::Cast(CastKind::Transmute, op, _) => op.place(),
+                        Rvalue::Aggregate(AggregateKind::Adt(..), fields) => {
+                            fields.iter().next_back().and_then(|op| op.place())
+                        }
+                        _ => None,
+                    };
+                    first_iter = (source.is_some() && source == first_iter).then_some(*dest);
+                }
+                StatementKind::Assign(..) if narrow && arrays == 2 && zip.is_none() => {
+                    divisors = [false; 2];
+                }
+                StatementKind::Assign(..) => {}
+                _ => return false,
+            }
+            let Some(rest) = budget.checked_sub(1) else { return false };
+            budget = rest;
+        }
+        match &data.terminator.kind {
+            TerminatorKind::Return
+            | TerminatorKind::Goto { .. }
+            | TerminatorKind::SwitchInt { .. } => {}
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target: Some(target),
+                unwind: UnwindAction::Continue | UnwindAction::Unreachable,
+                ..
+            } => {
+                let Some((did, _)) = func.const_fn_def() else { return false };
+                if let Some((producer, local, next)) = zip {
+                    let [iter, _, reducer] = &args[..] else { return false };
+                    if folded
+                        || did.krate != producer
+                        || bb != next
+                        || (straight
+                            && (destination.as_local() != Some(RETURN_PLACE)
+                                || !matches!(
+                                    body[*target].terminator.kind,
+                                    TerminatorKind::Return
+                                )))
+                        || iter.node.place() != Some(local)
+                        || tcx.opt_item_name(did).is_none_or(|name| name.as_str() != "fold")
+                    {
+                        return false;
+                    }
+                    // A user fold can hide expensive loop-carried work behind a small MIR
+                    // body. For map(...).sum() and map(...).product(), core's adapter
+                    // captures the mapper and a reduction closure from core itself.
+                    let ty::Closure(adapter, env) = reducer.node.ty(body, tcx).kind() else {
+                        return false;
+                    };
+                    if adapter.krate != producer {
+                        return false;
+                    }
+                    let captures = env.as_closure().upvar_tys();
+                    if captures.len() != 2
+                        || !captures.iter().any(
+                            |ty| matches!(ty.kind(), ty::Closure(op, _) if op.krate == producer),
+                        )
+                    {
+                        return false;
+                    }
+                    if narrow {
+                        if !tcx.sess.rust_target_features.contains(&sym::avx2)
+                            || !captures
+                                .iter()
+                                .any(|ty| simple_lane_mapper(tcx, ty, divisors, guarded_avx2))
+                        {
+                            return false;
+                        }
+                    } else if captures.iter().any(|ty| forwards_to_noinline(tcx, ty)) {
+                        return false;
+                    }
+                    folded = true;
+                } else {
+                    let [left, right] = &args[..] else { return false };
+                    if arrays != 2
+                        || lengths[0] != lengths[1]
+                        || right.node.place() != second
+                        || !tcx.is_diagnostic_item(sym::iter_zip, did)
+                    {
+                        return false;
+                    }
+                    if narrow {
+                        divisors[0] &= first_iter.is_some() && left.node.place() == first_iter;
+                    }
+                    zip = Some((did.krate, *destination, *target));
+                }
+            }
+            _ => return false,
+        }
+    }
+    folded
+}
+
+fn cheap_divisor(n: u128, guarded_avx2: bool) -> bool {
+    (1..=u128::from(u32::MAX)).contains(&n) && (!guarded_avx2 || n.is_power_of_two())
+}
+
+// Avoid duplicating calls or expensive loop bodies hidden inside the mapper.
+fn simple_lane_mapper(
+    tcx: TyCtxt<'_>,
+    capture: Ty<'_>,
+    divisors: [bool; 2],
+    guarded_avx2: bool,
+) -> bool {
+    fn simple(
+        expr: &hir::Expr<'_>,
+        depth: u8,
+        lanes: &[Option<hir::HirId>; 2],
+        types: Option<&ty::TypeckResults<'_>>,
+    ) -> bool {
+        use hir::BinOpKind::*;
+        match expr.kind {
+            hir::ExprKind::Path(_) | hir::ExprKind::Lit(_) => true,
+            hir::ExprKind::Binary(op, lhs, rhs) if depth > 0 => {
+                if types.is_some_and(|types| types.is_method_call(expr)) {
+                    return false;
+                }
+                let cheap = match op.node {
+                    Add | Sub | Mul | BitXor | BitAnd | BitOr | Shl | Shr => true,
+                    Div | Rem => match rhs.kind {
+                        hir::ExprKind::Lit(lit) => {
+                            matches!(
+                                lit.node,
+                                rustc_ast::LitKind::Int(n, _)
+                                    if cheap_divisor(n.get(), types.is_some())
+                            )
+                        }
+                        hir::ExprKind::Path(hir::QPath::Resolved(_, path)) => {
+                            matches!(
+                                path.res,
+                                hir::def::Res::Local(id) if lanes.contains(&Some(id))
+                            )
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                cheap
+                    && simple(lhs, depth - 1, lanes, types)
+                    && simple(rhs, depth - 1, lanes, types)
+            }
+            _ => false,
+        }
+    }
+
+    let ty::Closure(mapper, _) = capture.kind() else { return false };
+    let Some(mapper) = mapper.as_local() else { return false };
+    let Some(body) = tcx.hir_maybe_body_owned_by(mapper) else { return false };
+    let mut lanes = [None; 2];
+    if let [param] = body.params
+        && let hir::PatKind::Tuple(fields, _) = param.pat.kind
+        && fields.len() == 2
+    {
+        for (i, field) in fields.iter().enumerate() {
+            if divisors[i]
+                && let hir::PatKind::Binding(_, id, _, None) = field.kind
+            {
+                lanes[i] = Some(id);
+            }
+        }
+    }
+    // Guarded AVX2 candidates need built-in arithmetic throughout the mapper.
+    simple(body.value, 3, &lanes, guarded_avx2.then(|| tcx.typeck(mapper)))
+}
+
+// Unrolling a mapper that only forwards its inputs to a noinline function
+// duplicates calls at each use site. Check the local closure's source without
+// recursively requesting optimized MIR. Keep arithmetic in arguments eligible.
+fn forwards_to_noinline(tcx: TyCtxt<'_>, capture: Ty<'_>) -> bool {
+    let ty::Closure(mapper, _) = capture.kind() else { return false };
+    let Some(mapper) = mapper.as_local() else { return false };
+    let Some(body) = tcx.hir_maybe_body_owned_by(mapper) else { return false };
+    let expr = match body.value.kind {
+        hir::ExprKind::Block(block, _) if block.stmts.is_empty() => {
+            block.expr.unwrap_or(body.value)
+        }
+        _ => body.value,
+    };
+    let paths =
+        |args: &[hir::Expr<'_>]| args.iter().all(|arg| matches!(arg.kind, hir::ExprKind::Path(_)));
+    let (types, did, args) = match expr.kind {
+        hir::ExprKind::Call(callee, args) if paths(args) => {
+            let hir::ExprKind::Path(path) = callee.kind else { return false };
+            if let hir::QPath::Resolved(_, path) = path
+                && let hir::def::Res::Def(DefKind::Fn, did) = path.res
+            {
+                return matches!(tcx.codegen_fn_attrs(did).inline, InlineAttr::Never);
+            }
+            let types = tcx.typeck(mapper);
+            let hir::def::Res::Def(DefKind::AssocFn, did) = types.qpath_res(&path, callee.hir_id)
+            else {
+                return false;
+            };
+            (types, did, args)
+        }
+        hir::ExprKind::MethodCall(_, receiver, args, _)
+            if matches!(receiver.kind, hir::ExprKind::Path(_)) && paths(args) =>
+        {
+            // Keeping the body visible can remove repeated borrows at the call site.
+            let types = tcx.typeck(mapper);
+            if !types.expr_adjustments(receiver).is_empty()
+                || types.expr_ty_opt(receiver).is_none_or(|ty| ty.is_ref())
+            {
+                return false;
+            }
+            let Some(did) = types.type_dependent_def_id(expr.hir_id) else { return false };
+            (types, did, args)
+        }
+        _ => return false,
+    };
+    matches!(tcx.codegen_fn_attrs(did).inline, InlineAttr::Never)
+        && args.iter().all(|arg| types.expr_ty_adjusted_opt(arg).is_some_and(|ty| !ty.is_ref()))
 }
 
 // Only expose a three-block checked unsigned conversion. The sole call must be

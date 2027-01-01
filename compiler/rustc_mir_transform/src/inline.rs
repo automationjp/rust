@@ -29,6 +29,38 @@ use crate::{PassPolicy, check_inline, util};
 
 pub(crate) mod cycle;
 
+// Cost estimation needs only test-and-set. Most callees fit in one word,
+// so keep that word on the stack and use a dense set for larger graphs.
+enum VisitedBlocks {
+    Small(u64),
+    Large(DenseBitSet<BasicBlock>),
+}
+
+impl VisitedBlocks {
+    fn new(count: usize) -> Self {
+        if count <= u64::BITS as usize {
+            Self::Small(0)
+        } else {
+            Self::Large(DenseBitSet::new_empty(count))
+        }
+    }
+
+    fn insert(&mut self, bb: BasicBlock) -> bool {
+        match self {
+            Self::Small(bits) => {
+                let mask = 1_u64 << bb.index();
+                let fresh = *bits & mask == 0;
+                *bits |= mask;
+                fresh
+            }
+            Self::Large(visited) => visited.insert(bb),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
 const HISTORY_DEPTH_LIMIT: usize = 20;
 const TOP_DOWN_DEPTH_LIMIT: usize = 5;
 
@@ -388,13 +420,11 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
         let mut checker =
             CostChecker::new(tcx, self.typing_env(), Some(callsite.callee), callee_body);
 
-        checker.add_function_level_costs();
-
         // Traverse the MIR manually so we can account for the effects of inlining on the CFG.
         let mut work_list: SmallVec<[BasicBlock; 4]> = smallvec![START_BLOCK];
-        let mut visited = DenseBitSet::new_empty(callee_body.basic_blocks.len());
+        let mut visited = VisitedBlocks::new(callee_body.basic_blocks.len());
         while let Some(bb) = work_list.pop() {
-            if !visited.insert(bb.index()) {
+            if !visited.insert(bb) {
                 continue;
             }
 
@@ -430,12 +460,11 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
         // That attribute is often applied to very large functions that exceed LLVM's (very
         // generous) inlining threshold. Such functions are very poor MIR inlining candidates.
         // Always inlining #[inline(always)] functions in MIR, on net, slows down the compiler.
-        let cost = checker.cost();
-        if cost <= threshold {
-            debug!("INLINING {:?} [cost={} <= threshold={}]", callsite, cost, threshold);
+        if checker.fits_inline_threshold(threshold) {
+            debug!("INLINING {callsite:?} [block cost={}, threshold={threshold}]", checker.cost());
             Ok(())
         } else {
-            debug!("NOT inlining {:?} [cost={} > threshold={}]", callsite, cost, threshold);
+            debug!("NOT inlining {callsite:?} [block cost={}, threshold={threshold}]", checker.cost());
             Err("cost above threshold")
         }
     }

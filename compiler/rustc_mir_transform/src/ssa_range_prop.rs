@@ -18,9 +18,10 @@ use rustc_middle::mir::visit::MutVisitor;
 use rustc_middle::mir::{BasicBlock, Body, Location, Operand, Place, TerminatorKind, *};
 use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 use rustc_span::DUMMY_SP;
+use smallvec::SmallVec;
 
 use crate::PassPolicy;
-use crate::ssa::SsaLocals;
+use crate::ssa::SsaUses;
 
 pub(super) struct SsaRangePropagation;
 
@@ -49,7 +50,7 @@ impl<'tcx> crate::MirPass<'tcx> for SsaRangePropagation {
             return;
         }
         let typing_env = body.typing_env(tcx);
-        let ssa = SsaLocals::new(tcx, body, typing_env);
+        let ssa = SsaUses::new(tcx, body, typing_env);
         let cfg_cache = body.basic_blocks.cfg_cache();
         let dominators = cfg_cache.dominators(&body.basic_blocks);
         let predecessors = cfg_cache.predecessors(&body.basic_blocks);
@@ -67,11 +68,14 @@ impl<'tcx> crate::MirPass<'tcx> for SsaRangePropagation {
 struct RangeSet<'tcx, 'body, 'a> {
     tcx: TyCtxt<'tcx>,
     typing_env: TypingEnv<'tcx>,
-    ssa: &'a SsaLocals,
+    ssa: &'a SsaUses,
     local_decls: &'body LocalDecls<'tcx>,
     dominators: &'a Dominators<BasicBlock>,
-    /// Known ranges at each locations.
-    ranges: FxHashMap<Place<'tcx>, Vec<(Location, WrappingRange)>>,
+    /// Most places have only one range. Keep it in the map entry to avoid
+    /// allocating a separate buffer for each of those places.
+    ranges: FxHashMap<Place<'tcx>, SmallVec<[(Location, WrappingRange); 1]>>,
+    /// Only singleton ranges can replace individual operands with constants.
+    has_singleton: bool,
     predecessors: &'a Predecessors,
 }
 
@@ -79,7 +83,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
     fn new(
         tcx: TyCtxt<'tcx>,
         typing_env: TypingEnv<'tcx>,
-        ssa: &'a SsaLocals,
+        ssa: &'a SsaUses,
         local_decls: &'body LocalDecls<'tcx>,
         dominators: &'a Dominators<BasicBlock>,
         predecessors: &'a Predecessors,
@@ -91,6 +95,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             local_decls,
             dominators,
             ranges: FxHashMap::default(),
+            has_singleton: false,
             predecessors,
         }
     }
@@ -102,19 +107,24 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
     /// Create a new known range at the location.
     fn insert_range(&mut self, place: Place<'tcx>, location: Location, range: WrappingRange) {
         assert!(self.is_ssa(place));
+        self.has_singleton |= range.start == range.end;
         self.ranges.entry(place).or_default().push((location, range));
     }
 
     // Normalize a comparison to "local op constant". Only equality is valid
     // for signed inputs here: the ranges below are ordered by unsigned bits.
-    fn comparison(&self, rhs: &Rvalue<'tcx>) -> Option<(Place<'tcx>, BinOp, u128, u128)> {
+    fn comparison(
+        &self,
+        rhs: &Rvalue<'tcx>,
+        for_branch: bool,
+    ) -> Option<(Place<'tcx>, BinOp, u128, u128)> {
         let Rvalue::BinaryOp(op, operands) = rhs else { return None };
         if !matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) {
             return None;
         }
         let (input, constant, op) = match operands.as_ref() {
-            (Operand::Copy(input), Operand::Constant(c)) => (*input, c.const_, *op),
-            (Operand::Constant(c), Operand::Copy(input)) => {
+            (input, Operand::Constant(c)) => (input, c.const_, *op),
+            (Operand::Constant(c), input) => {
                 let swapped = match op {
                     BinOp::Lt => BinOp::Gt,
                     BinOp::Le => BinOp::Ge,
@@ -122,8 +132,15 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
                     BinOp::Ge => BinOp::Le,
                     _ => *op,
                 };
-                (*input, c.const_, swapped)
+                (input, c.const_, swapped)
             }
+            _ => return None,
+        };
+        // A final use can consume a known range, but recording new facts for
+        // that use would be pointless. Never carry facts past a move.
+        let input = match input {
+            Operand::Copy(place) => *place,
+            Operand::Move(place) if !for_branch => *place,
             _ => return None,
         };
         let local = input.as_local()?;
@@ -131,8 +148,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         if !(matches!(ty.kind(), ty::Uint(_))
             || (ty.is_integral() && matches!(op, BinOp::Eq | BinOp::Ne)))
             || constant.ty() != ty
-            || !self.is_ssa(input)
-            || self.ssa.num_direct_uses(local) < 2
+            || (for_branch && (!self.is_ssa(input) || self.ssa.num_direct_uses(local) < 2))
         {
             return None;
         }
@@ -165,7 +181,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         if test.as_local().is_none() || discr.place() != Some(*test) || !self.is_ssa(*test) {
             return;
         }
-        let Some((input, op, bits, max)) = self.comparison(rhs) else { return };
+        let Some((input, op, bits, max)) = self.comparison(rhs, true) else { return };
 
         // Carry the other endpoint through nested guards, e.g. x >= 8 && x < 16.
         let source = Location { block: bb, statement_index: data.statements.len() };
@@ -194,7 +210,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
     fn simplify_comparison(&self, rhs: &Rvalue<'tcx>, location: Location) -> Option<bool> {
         if let Rvalue::BinaryOp(op, operands) = rhs
             && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
-            && let (Operand::Copy(left), Operand::Copy(right)) = operands.as_ref()
+            && let (Some(left), Some(right)) = (operands.0.place(), operands.1.place())
         {
             // Separate guards on the index and length can imply index < length.
             let ty = self.local_decls[left.as_local()?].ty;
@@ -202,11 +218,11 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
                 return None;
             }
             // Only SSA places are entered into the range map.
-            let a = self.get_range(left, location)?;
-            let b = self.get_range(right, location)?;
+            let a = self.get_range(&left, location)?;
+            let b = self.get_range(&right, location)?;
             return test_ranges(*op, a, b);
         }
-        let (input, op, bits, _) = self.comparison(rhs)?;
+        let (input, op, bits, _) = self.comparison(rhs, false)?;
         let range = self.get_range(&input, location)?;
         test_ranges(op, range, WrappingRange { start: bits, end: bits })
     }
@@ -218,15 +234,76 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         rhs: &Rvalue<'tcx>,
         location: Location,
     ) -> Option<(Place<'tcx>, WrappingRange, bool)> {
+        if let Rvalue::Cast(CastKind::IntToInt, operand, to) = rhs {
+            let input = operand.place()?;
+            let from = self.local_decls[input.as_local()?].ty;
+            let ty::Uint(src) = from.kind() else { return None };
+            let ty::Uint(dst) = to.kind() else { return None };
+            if !self.is_ssa(input) {
+                return None;
+            }
+            let pointer_bits = self.tcx.data_layout.pointer_size().bits();
+            let src_width = src.bit_width().unwrap_or(pointer_bits);
+            let dst_width = dst.bit_width().unwrap_or(pointer_bits);
+            let range = match self.get_range(&input, location) {
+                Some(range) => range,
+                // Only widening can give a useful bound without a prior range.
+                None if src_width < dst_width => {
+                    WrappingRange::full(rustc_abi::Size::from_bits(src_width))
+                }
+                None => return None,
+            };
+            // Keep the cast and propagate the bounds only if every value fits.
+            // Truncating just the endpoints could hide a wrap inside the range.
+            let max = rustc_abi::Size::from_bits(dst_width).unsigned_int_max();
+            return (range.start <= range.end && range.end <= max).then_some((input, range, false));
+        }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };
+        if matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::BitOr | BinOp::BitXor
+        ) {
+            if self.ranges.is_empty() {
+                return None;
+            }
+            let (operand, constant, constant_left) = match args.as_ref() {
+                (x, Operand::Constant(c)) => (x, c.const_, false),
+                (Operand::Constant(c), x) => (x, c.const_, true),
+                _ => return None,
+            };
+            // Only SSA places are in the range map. A temporary such as
+            // `sum % 11` may be moved into `11 - tmp`; keep that move intact.
+            let input = operand.place()?;
+            let prior = self.get_range(&input, location)?;
+            let ty = self.local_decls[input.as_local()?].ty;
+            let ty::Uint(src) = ty.kind() else { return None };
+            let n = constant.try_to_scalar_int()?;
+            let bits = n.to_bits(n.size());
+            let range = if *op == BinOp::Shl {
+                let width =
+                    src.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+                if constant_left || bits >= u128::from(width) {
+                    return None;
+                }
+                let max = rustc_abi::Size::from_bits(width).unsigned_int_max();
+                offset_range(BinOp::Mul, prior, 1_u128 << bits, false, max)?
+            } else {
+                if constant.ty() != ty {
+                    return None;
+                }
+                offset_range(*op, prior, bits, constant_left, n.size().unsigned_int_max())?
+            };
+            return Some((input, range, false));
+        }
         if !matches!(op, BinOp::Rem | BinOp::Div | BinOp::BitAnd | BinOp::Shr) {
             return None;
         }
-        let (input, constant) = match args.as_ref() {
-            (Operand::Copy(p), Operand::Constant(c)) => (*p, c.const_),
-            (Operand::Constant(c), Operand::Copy(p)) if *op == BinOp::BitAnd => (*p, c.const_),
+        let (operand, constant) = match args.as_ref() {
+            (x, Operand::Constant(c)) => (x, c.const_),
+            (Operand::Constant(c), x) if *op == BinOp::BitAnd => (x, c.const_),
             _ => return None,
         };
+        let input = operand.place()?;
         let ty = self.local_decls[input.as_local()?].ty;
         let ty::Uint(src) = ty.kind() else { return None };
         if !self.is_ssa(input) {
@@ -245,7 +322,9 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         };
         let prior = self.get_range(&input, location).unwrap_or_else(|| WrappingRange::full(size));
         let (result, unchanged) = index_range(*op, n.to_bits(n.size()), prior, size.bits())?;
-        Some((input, result, unchanged))
+        // A moved temporary carries the same range, but the identity rewrite
+        // below emits a Copy. Keep the original operation for a Move.
+        Some((input, result, unchanged && matches!(operand, Operand::Copy(_))))
     }
 
     /// Get the known range at the location.
@@ -278,6 +357,13 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         None
     }
 
+    // A range learned from the only use of a scalar cannot be consumed.
+    // Projected places are conservative: their local can have indirect uses.
+    fn can_reuse(&self, place: Place<'tcx>) -> bool {
+        self.is_ssa(place)
+            && place.as_local().is_none_or(|local| self.ssa.num_direct_uses(local) > 1)
+    }
+
     fn is_ssa(&self, place: Place<'tcx>) -> bool {
         self.ssa.is_ssa(place.local) && place.is_stable_offset()
     }
@@ -304,6 +390,46 @@ fn narrow_range(prior: Option<WrappingRange>, next: WrappingRange) -> Option<Wra
     (start <= end).then_some(WrappingRange { start, end })
 }
 
+// Reject the entire interval if any result would wrap at the target width.
+// Subtracting from a constant reverses the order of the endpoints.
+fn offset_range(
+    op: BinOp,
+    input: WrappingRange,
+    n: u128,
+    constant_left: bool,
+    max: u128,
+) -> Option<WrappingRange> {
+    let WrappingRange { start, end } = input;
+    if start > end || end > max || n > max {
+        return None;
+    }
+    match op {
+        // Changing only the common high bits translates the entire interval.
+        // Checking the endpoints alone would miss a carry through a variable bit.
+        BinOp::BitOr | BinOp::BitXor
+            if n.trailing_zeros() >= u128::BITS - (start ^ end).leading_zeros() =>
+        {
+            let tag = |v| if op == BinOp::BitOr { v | n } else { v ^ n };
+            Some(WrappingRange { start: tag(start), end: tag(end) })
+        }
+        // A fixed stride preserves order only if no input can wrap.
+        BinOp::Mul => {
+            let last = end.checked_mul(n)?;
+            (last <= max).then_some(WrappingRange { start: start * n, end: last })
+        }
+        BinOp::Add if end <= max - n => {
+            Some(WrappingRange { start: start + n, end: end + n })
+        }
+        BinOp::Sub if constant_left && end <= n => {
+            Some(WrappingRange { start: n - end, end: n - start })
+        }
+        BinOp::Sub if !constant_left && start >= n => {
+            Some(WrappingRange { start: start - n, end: end - n })
+        }
+        _ => None,
+    }
+}
+
 fn index_range(
     op: BinOp,
     n: u128,
@@ -316,7 +442,20 @@ fn index_range(
     }
     match op {
         BinOp::Rem if end < n => Some((input, true)),
-        BinOp::Rem => Some((WrappingRange { start: 0, end: n.checked_sub(1)? }, false)),
+        BinOp::Rem => {
+            let max = n.checked_sub(1)?;
+            let span = end - start;
+            // Skip the remainder calculation for a full period or a range straddling n.
+            if start >= n && span < max {
+                let last = end % n;
+                // Stepping back by the span stays in the same quotient exactly
+                // when it does not cross the preceding multiple of n.
+                if let Some(first) = last.checked_sub(span) {
+                    return Some((WrappingRange { start: first, end: last }, false));
+                }
+            }
+            Some((WrappingRange { start: 0, end: max }, false))
+        }
         BinOp::Div if n != 0 => {
             Some((WrappingRange { start: start / n, end: end / n }, n == 1))
         }
@@ -389,12 +528,14 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
                 *rhs = Rvalue::Use(Operand::Constant(Box::new(constant)), WithRetag::Yes);
                 return;
             }
+        }
+        if self.has_singleton {
             self.super_statement(statement, location);
         }
         match &statement.kind {
             StatementKind::Intrinsic(NonDivergingIntrinsic::Assume(operand))
                 if let Some(place) = operand.place()
-                    && self.is_ssa(place) =>
+                    && self.can_reuse(place) =>
             {
                 let successor = location.successor_within_block();
                 let range = WrappingRange { start: 1, end: 1 };
@@ -405,13 +546,13 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
     }
 
     fn visit_terminator(&mut self, terminator: &mut Terminator<'tcx>, location: Location) {
-        if !self.ranges.is_empty() {
+        if self.has_singleton {
             self.super_terminator(terminator, location);
         }
         match &terminator.kind {
             TerminatorKind::Assert { cond, expected, target, msg, .. }
                 if let Some(place) = cond.place()
-                    && self.is_ssa(place) =>
+                    && self.can_reuse(place) =>
             {
                 let successor = target.start_location();
                 if location.strictly_dominates(successor, &self.dominators)
@@ -426,24 +567,47 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
             }
             TerminatorKind::SwitchInt { discr, targets }
                 if let Some(place) = discr.place()
-                    && self.is_ssa(place)
+                    && self.can_reuse(place)
                     // Reduce the potential compile-time overhead.
                     && targets.all_targets().len() < 16 =>
             {
-                let is_bool = place.ty(self.local_decls, self.tcx).ty.is_bool();
+                let ty = place.ty(self.local_decls, self.tcx).ty;
+                let is_bool = ty.is_bool();
                 if is_bool && targets.all_values().iter().any(|val| val.get() > 1) {
                     return;
                 }
-                // CfgCache records one predecessor per edge, including repeated
-                // switch targets and the fallback. A single incoming edge thus
-                // also guarantees that exactly one case selects this block.
-                for (val, target) in targets.iter() {
-                    let successor = target.start_location();
-                    if self.has_unique_predecessor(successor.block) {
-                        assert_ne!(location.block, successor.block);
-                        let range = WrappingRange { start: val, end: val };
-                        self.insert_range(place, successor, range);
+                let mut cases = targets.iter().peekable();
+                while let Some((val, target)) = cases.next() {
+                    let mut range = WrappingRange { start: val, end: val };
+                    if !self.has_unique_predecessor(target) {
+                        if target == START_BLOCK
+                            || target == location.block
+                            || !matches!(ty.kind(), ty::Uint(_))
+                            || !matches!(discr, Operand::Copy(_))
+                            || place.as_local().is_none()
+                        {
+                            continue;
+                        }
+                        // A shared arm such as `1 | 4 | 7` gives an inclusive bound.
+                        let mut count = 1;
+                        while let Some((value, _)) = cases.next_if(|&(_, bb)| bb == target) {
+                            range.start = range.start.min(value);
+                            range.end = range.end.max(value);
+                            count += 1;
+                        }
+                        // CfgCache counts edges, including the fallback. Reject
+                        // any other entry, even a non-adjacent case of this switch.
+                        if count != self.predecessors[target].len() {
+                            continue;
+                        }
+                        let Some(narrowed) = narrow_range(self.get_range(&place, location), range)
+                        else {
+                            continue;
+                        };
+                        range = narrowed;
                     }
+                    assert_ne!(location.block, target);
+                    self.insert_range(place, target.start_location(), range);
                 }
 
                 // FIXME: The range for the otherwise target be extend to more types.

@@ -121,7 +121,7 @@ use rustc_span::{DUMMY_SP, bug};
 use smallvec::SmallVec;
 use tracing::{debug, instrument, trace};
 
-use crate::ssa::{MaybeUninitializedLocals, SsaLocals};
+use crate::ssa::{MaybeUninitializedLocals, SsaDefinitions};
 use crate::{PassPolicy, canonicalization};
 
 pub(super) struct GVN;
@@ -136,7 +136,9 @@ impl<'tcx> crate::MirPass<'tcx> for GVN {
         debug!(def_id = ?body.source.def_id());
 
         let typing_env = body.typing_env(tcx);
-        let ssa = SsaLocals::new(tcx, body, typing_env);
+        // GVN only needs SSA membership and dominance. It builds its own
+        // reverse mapping and never consumes copy classes or assignment order.
+        let ssa = SsaDefinitions::new(tcx, body, typing_env);
         let cfg_cache = body.basic_blocks.cfg_cache();
         let dominators = cfg_cache.dominators(&body.basic_blocks);
 
@@ -175,7 +177,9 @@ impl<'tcx> crate::MirPass<'tcx> for GVN {
                 maybe_uninit,
             };
 
-            for (bb, data) in traversal::reachable(body) {
+            // The checker only accumulates a set over reachable blocks. The
+            // fixpoint is already complete, so reuse the order cached above.
+            for (bb, data) in traversal::reverse_postorder(body) {
                 storage_checker.visit_basic_block_data(bb, data);
             }
 
@@ -391,16 +395,17 @@ struct VnState<'body, 'a, 'tcx> {
     is_coroutine: bool,
     /// Value stored in each local.
     locals: IndexVec<Local, Option<VnIndex>>,
-    /// Locals that are assigned that value.
-    // This vector does not hold all the values of `VnIndex` that we create.
-    rev_locals: IndexVec<VnIndex, SmallVec<[Local; 1]>>,
+    /// First and last SSA locals assigned each value, in visitation order.
+    rev_locals: IndexVec<VnIndex, Option<(Local, Local)>>,
+    /// An SSA local belongs to at most one list, so its index can carry the link.
+    next_local: IndexVec<Local, Option<Local>>,
     values: ValueSet<'a, 'tcx>,
     /// Values evaluated as constants if possible.
     /// - `None` are values not computed yet;
     /// - `Some(None)` are values for which computation has failed;
     /// - `Some(Some(op))` are successful computations.
     evaluated: IndexVec<VnIndex, Option<Option<&'a OpTy<'tcx>>>>,
-    ssa: &'body SsaLocals,
+    ssa: &'body SsaDefinitions,
     dominators: &'a Dominators<BasicBlock>,
     reused_locals: DenseBitSet<Local>,
     arena: &'a DroplessArena,
@@ -411,18 +416,16 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
         body: &Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
-        ssa: &'body SsaLocals,
+        ssa: &'body SsaDefinitions,
         dominators: &'a Dominators<BasicBlock>,
         local_decls: &'body LocalDecls<'tcx>,
         arena: &'a DroplessArena,
     ) -> Self {
-        // Compute a rough estimate of the number of values in the body from the number of
-        // statements. This is meant to reduce the number of allocations, but it's all right if
-        // we miss the exact amount. We estimate based on 2 values per statement (one in LHS and
-        // one in RHS) and 4 values per terminator (for call operands).
-        let num_values =
-            2 * body.basic_blocks.iter().map(|bbdata| bbdata.statements.len()).sum::<usize>()
-                + 4 * body.basic_blocks.len();
+        // Budget a value per local, an extra value per block for projections or
+        // terminator operands, and two constants for small bodies. Storage markers
+        // and other non-defining statements should not inflate all the tables.
+        // Bodies with many distinct intermediate values can still grow them.
+        let num_values = local_decls.len() + body.basic_blocks.len() + 2;
         VnState {
             tcx,
             ecx: InterpCx::new(tcx, DUMMY_SP, typing_env, DummyMachine),
@@ -430,6 +433,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             is_coroutine: body.coroutine.is_some(),
             locals: IndexVec::from_elem(None, local_decls),
             rev_locals: IndexVec::with_capacity(num_values),
+            next_local: IndexVec::from_elem(None, local_decls),
             values: ValueSet::new(num_values),
             evaluated: IndexVec::with_capacity(num_values),
             ssa,
@@ -451,7 +455,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         let index = self.values.insert_unique(ty, value);
         let _index = self.evaluated.push(None);
         debug_assert_eq!(index, _index);
-        let _index = self.rev_locals.push(SmallVec::new());
+        let _index = self.rev_locals.push(None);
         debug_assert_eq!(index, _index);
         index
     }
@@ -463,7 +467,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             // Grow `evaluated` and `rev_locals` here to amortize the allocations.
             let _index = self.evaluated.push(None);
             debug_assert_eq!(index, _index);
-            let _index = self.rev_locals.push(SmallVec::new());
+            let _index = self.rev_locals.push(None);
             debug_assert_eq!(index, _index);
         }
         index
@@ -552,8 +556,15 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     #[instrument(level = "trace", skip(self))]
     fn assign(&mut self, local: Local, value: VnIndex) {
         debug_assert!(self.ssa.is_ssa(local));
+        debug_assert!(self.locals[local].is_none());
         self.locals[local] = Some(value);
-        self.rev_locals[value].push(local);
+        match &mut self.rev_locals[value] {
+            Some((_, last)) => {
+                self.next_local[*last] = Some(local);
+                *last = local;
+            }
+            slot @ None => *slot = Some((local, local)),
+        }
     }
 
     fn insert_bool(&mut self, flag: bool) -> VnIndex {
@@ -578,13 +589,32 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     fn eval_to_const_inner(&mut self, value: VnIndex) -> Option<OpTy<'tcx>> {
         use Value::*;
         let ty = self.ty(value);
+        let operation = self.get(value);
+        // These result types cannot take the ZST shortcut below. If the first
+        // required input already failed evaluation, avoid a layout query.
+        // In particular, do not skip an unevaluated lhs just because the rhs failed.
+        if matches!(ty.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_)) {
+            match operation {
+                Projection(base, _)
+                | Discriminant(base)
+                | UnaryOp(_, base)
+                | BinaryOp(_, base, _)
+                | Cast { value: base, .. }
+                    if matches!(self.evaluated[base], Some(None)) =>
+                {
+                    return None;
+                }
+                RuntimeChecks(_) => return None,
+                _ => {}
+            }
+        }
         // Avoid computing layouts inside a coroutine, as that can cause cycles.
         let ty = if !self.is_coroutine || ty.is_scalar() {
             self.ecx.layout_of(ty).ok()?
         } else {
             return None;
         };
-        let op = match self.get(value) {
+        let op = match operation {
             _ if ty.is_zst() => ImmTy::uninit(ty).into(),
 
             Opaque(_) | Argument(_) => return None,
@@ -941,6 +971,9 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     /// Simplify the projection chain if we know better.
     #[instrument(level = "trace", skip(self))]
     fn simplify_place_projection(&mut self, place: &mut Place<'tcx>, location: Location) {
+        if place.projection.is_empty() {
+            return;
+        }
         // If the projection is indirect, we treat the local as a value, so can replace it with
         // another local.
         if place.is_indirect_first_projection()
@@ -1051,6 +1084,16 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         }
     }
 
+    // Constants already carry a box, including when simplify_operand
+    // just propagated a constant into an assignment's RHS.
+    fn set_constant(operand: &mut Operand<'tcx>, value: ConstOperand<'tcx>) {
+        if let Operand::Constant(existing) = operand {
+            **existing = value;
+        } else {
+            *operand = Operand::Constant(Box::new(value));
+        }
+    }
+
     #[instrument(level = "trace", skip(self), ret)]
     fn simplify_operand(
         &mut self,
@@ -1065,7 +1108,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             }
         };
         if let Some(const_) = self.try_as_constant(value) {
-            *operand = Operand::Constant(Box::new(const_));
+            Self::set_constant(operand, const_);
         } else if let Value::RuntimeChecks(c) = self.get(value) {
             *operand = Operand::RuntimeChecks(c);
         }
@@ -1466,6 +1509,59 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             return None;
         }
 
+        // Repeated operands can be recognized by value number alone.
+        // Avoid a layout query and constant evaluation in these cases.
+        if matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor)
+            && (lhs_ty.is_integral() || lhs_ty.is_bool())
+        {
+            if lhs == rhs && op != BinOp::BitXor {
+                return Some(lhs);
+            }
+            for (nested, other) in [(lhs, rhs), (rhs, lhs)] {
+                let Value::BinaryOp(inner, x, y) = self.get(nested) else { continue };
+                if other != x && other != y {
+                    continue;
+                }
+                match (op, inner) {
+                    // (x & y) & x and (x | y) | x reuse the inner value.
+                    (BinOp::BitAnd, BinOp::BitAnd) | (BinOp::BitOr, BinOp::BitOr) => {
+                        return Some(nested);
+                    }
+                    // Absorption: (x & y) | x and (x | y) & x both equal x.
+                    (BinOp::BitOr, BinOp::BitAnd) | (BinOp::BitAnd, BinOp::BitOr) => {
+                        return Some(other);
+                    }
+                    (BinOp::BitXor, BinOp::BitXor) => return Some(if other == x { y } else { x }),
+                    _ => {}
+                }
+            }
+        }
+
+        // The remaining rules for these operations require at least one
+        // constant, except for subtraction and XOR of identical operands.
+        // Some(None) is a cached failure. None is still unevaluated.
+        if lhs != rhs
+            && matches!(
+                op,
+                BinOp::Add
+                    | BinOp::AddUnchecked
+                    | BinOp::Sub
+                    | BinOp::SubUnchecked
+                    | BinOp::Mul
+                    | BinOp::MulUnchecked
+                    | BinOp::Shl
+                    | BinOp::Shr
+                    | BinOp::Offset
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+            )
+            && matches!(self.evaluated[lhs], Some(None))
+            && matches!(self.evaluated[rhs], Some(None))
+        {
+            return None;
+        }
+
         let layout = self.ecx.layout_of(lhs_ty).ok()?;
 
         let mut as_bits = |value: VnIndex| {
@@ -1559,8 +1655,23 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             }
             // When the divisor exceeds every possible dividend, the quotient
             // is zero and the remainder is the dividend. This excludes zero divisors.
-            (BinOp::Div | BinOp::Rem, Right(v), Left(divisor))
-                if unsigned_within_limit(v, divisor, false) =>
+            (BinOp::Div | BinOp::Rem, Left(n), Right(d))
+                if matches!(lhs_ty.kind(), ty::Uint(_)) && self.or_lower_bound(d)? > n =>
+            {
+                if op == BinOp::Rem {
+                    lhs
+                } else {
+                    self.insert_scalar(lhs_ty, Scalar::from_uint(0u128, layout.size))
+                }
+            }
+            (BinOp::Div | BinOp::Rem, Right(v), divisor)
+                if match divisor {
+                    Left(n) => unsigned_within_limit(v, n, false),
+                    Right(d) => {
+                        matches!(lhs_ty.kind(), ty::Uint(_))
+                            && self.unsigned_ordered(v, d, true, layout.size)
+                    }
+                } =>
             {
                 if op == BinOp::Rem {
                     v
@@ -1617,7 +1728,8 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 };
                 let safe = match op {
                     BinOp::SubWithOverflow => match (a, b) {
-                        (Right(x), Right(y)) => self.unsigned_ordered(y, x, false),
+                        (Right(x), Right(y)) => self.unsigned_ordered(y, x, false, layout.size),
+                        (Right(x), Left(limit)) => self.or_lower_bound(x)? >= limit,
                         (Left(limit), Right(y)) => unsigned_within_limit(y, limit, true),
                         _ => false,
                     },
@@ -1658,9 +1770,9 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 // producing operation. In particular, i % n need not be < m.
                 let (lo, hi) = if matches!(op, BinOp::Gt | BinOp::Ge) { (y, x) } else { (x, y) };
                 let strict = matches!(op, BinOp::Lt | BinOp::Gt);
-                if self.unsigned_ordered(lo, hi, strict) {
+                if self.unsigned_ordered(lo, hi, strict, layout.size) {
                     self.insert_bool(true)
-                } else if self.unsigned_ordered(hi, lo, !strict) {
+                } else if self.unsigned_ordered(hi, lo, !strict, layout.size) {
                     self.insert_bool(false)
                 } else {
                     return None;
@@ -1678,9 +1790,23 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             {
                 self.insert_bool(false)
             }
+            (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Right(v), Left(limit))
+            | (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Left(limit), Right(v))
+                if matches!(lhs_ty.kind(), ty::Uint(_)) =>
+            {
+                let min = self.or_lower_bound(v)?;
+                let greater = matches!(op, BinOp::Gt | BinOp::Ge) == matches!(a, Right(_));
+                // Equality at the lower bound can only prove >= or disprove <.
+                let inclusive = matches!(op, BinOp::Le | BinOp::Ge);
+                if min < limit || (min == limit && greater != inclusive) {
+                    return None;
+                }
+                self.insert_bool(greater)
+            }
             (BinOp::Eq | BinOp::Ne, Right(v), Left(limit))
             | (BinOp::Eq | BinOp::Ne, Left(limit), Right(v))
-                if limit != 0 && unsigned_within_limit(v, limit, false) =>
+                if matches!(lhs_ty.kind(), ty::Uint(_))
+                    && self.excludes_unsigned_value(v, layout.size, limit) =>
             {
                 self.insert_bool(op == BinOp::Ne)
             }
@@ -1692,6 +1818,14 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             (BinOp::Eq, a, b) if a == b => self.insert_bool(true),
             (BinOp::Ne, Left(a), Left(b)) => self.insert_bool(a != b),
             (BinOp::Ne, a, b) if a == b => self.insert_bool(false),
+            // Strict order excludes equality even if neither value is a constant.
+            (BinOp::Eq | BinOp::Ne, Right(x), Right(y))
+                if matches!(lhs_ty.kind(), ty::Uint(_))
+                    && (self.unsigned_ordered(x, y, true, layout.size)
+                        || self.unsigned_ordered(y, x, true, layout.size)) =>
+            {
+                self.insert_bool(op == BinOp::Ne)
+            }
             _ => return None,
         };
 
@@ -1704,13 +1838,45 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         }
     }
 
+    fn constant_bits(&self, index: VnIndex) -> Option<u128> {
+        let scalar = if let Value::Constant { value, .. } = self.get(index) {
+            value.try_to_scalar_int()?
+        } else {
+            // A folded integer expression can have a cached value while its
+            // value number still describes the operation. Do not evaluate here.
+            let operand = self.evaluated[index]??;
+            if !operand.layout.ty.is_integral() {
+                return None;
+            }
+            self.ecx.read_scalar(operand).discard_err()?.try_to_scalar_int().ok()?
+        };
+        Some(scalar.to_bits(scalar.size()))
+    }
+
+    // Every bit in the constant mask is set in the unsigned result.
+    fn or_lower_bound(&self, index: VnIndex) -> Option<u128> {
+        let Value::BinaryOp(BinOp::BitOr, x, y) = self.get(index) else { return None };
+        self.constant_bits(y).or_else(|| self.constant_bits(x))
+    }
+
+    fn excludes_unsigned_value(&self, index: VnIndex, size: Size, candidate: u128) -> bool {
+        match self.get(index) {
+            Value::BinaryOp(op @ (BinOp::BitAnd | BinOp::BitOr), x, y) => {
+                let Some(mask) = self.constant_bits(y).or_else(|| self.constant_bits(x)) else {
+                    return false;
+                };
+                // A sparse AND can never set a missing bit. An OR must set every mask bit.
+                if op == BinOp::BitAnd { candidate & !mask != 0 } else { mask & !candidate != 0 }
+            }
+            _ => {
+                candidate != 0 && self.unsigned_upper_bound(index, size).is_some_and(|m| m < candidate)
+            }
+        }
+    }
+
     // Inspect one producer only. The caller checks that its result is unsigned.
     fn unsigned_upper_bound(&self, index: VnIndex, size: Size) -> Option<u128> {
-        let bits = |i| {
-            let Value::Constant { value, .. } = self.get(i) else { return None };
-            let scalar = value.try_to_scalar_int()?;
-            Some(scalar.to_bits(scalar.size()))
-        };
+        let bits = |i| self.constant_bits(i);
         match self.get(index) {
             // Even a non-contiguous mask provides an upper bound.
             Value::BinaryOp(BinOp::BitAnd, x, y) => bits(y).or_else(|| bits(x)),
@@ -1731,16 +1897,31 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         }
     }
 
-    fn unsigned_ordered(&self, lo: VnIndex, hi: VnIndex, strict: bool) -> bool {
+    fn unsigned_ordered(&self, lo: VnIndex, hi: VnIndex, strict: bool, size: Size) -> bool {
         match self.get(lo) {
             // Reaching the result implies the divisor was nonzero. Its
             // preceding Assert is independent of this comparison.
-            Value::BinaryOp(BinOp::Rem, _, divisor) if divisor == hi => true,
-            _ if strict => false,
-            Value::BinaryOp(BinOp::Rem | BinOp::Div | BinOp::Shr, x, _) if x == hi => true,
-            Value::BinaryOp(BinOp::BitAnd, x, y) if x == hi || y == hi => true,
-            _ => matches!(self.get(hi), Value::BinaryOp(BinOp::BitOr, x, y) if x == lo || y == lo),
+            Value::BinaryOp(BinOp::Rem, _, divisor) if divisor == hi => return true,
+            Value::BinaryOp(BinOp::Rem | BinOp::Div | BinOp::Shr, x, _)
+                if !strict && x == hi =>
+            {
+                return true;
+            }
+            Value::BinaryOp(BinOp::BitAnd, x, y) if !strict && (x == hi || y == hi) => return true,
+            _ => {}
         }
+        let Value::BinaryOp(BinOp::BitOr, x, y) = self.get(hi) else { return false };
+        if !strict && (x == lo || y == lo) {
+            return true;
+        }
+        // For example, (a & 15) is strictly smaller than (b | 16).
+        // Touching endpoints only prove <=, never a zero quotient.
+        let Some(min) = self.constant_bits(y).or_else(|| self.constant_bits(x)) else {
+            return false;
+        };
+        self.unsigned_upper_bound(lo, size).is_some_and(|max| {
+            if strict { max < min } else { max <= min }
+        })
     }
 
     fn unsigned_width(&self, ty: Ty<'tcx>) -> Option<u64> {
@@ -2237,19 +2418,14 @@ impl<'tcx> VnState<'_, '_, 'tcx> {
         loc: Location,
         allow_complex_projection: bool,
     ) -> Option<Place<'tcx>> {
+        // A dominating local already represents the entire value.
+        if let Some(local) = self.try_as_local(index, loc) {
+            return Some(Place::from(local));
+        }
+
         let mut projection = SmallVec::<[PlaceElem<'tcx>; 1]>::new();
         loop {
-            if let Some(local) = self.try_as_local(index, loc) {
-                projection.reverse();
-                let place =
-                    Place { local, projection: self.tcx.mk_place_elems(projection.as_slice()) };
-                return Some(place);
-            } else if projection.last() == Some(&PlaceElem::Deref) {
-                // `Deref` can only be the first projection in a place.
-                // If we are here, we failed to find a local, and we already have a `Deref`.
-                // Trying to add projections will only result in an ill-formed place.
-                return None;
-            } else if let Value::Projection(pointer, proj) = self.get(index)
+            if let Value::Projection(pointer, proj) = self.get(index)
                 && (allow_complex_projection || proj.is_stable_offset())
                 && let Some(proj) = self.try_as_place_elem(self.ty(index), proj, loc)
             {
@@ -2266,6 +2442,14 @@ impl<'tcx> VnState<'_, '_, 'tcx> {
                 }
                 projection.push(proj);
                 index = pointer;
+                if let Some(local) = self.try_as_local(index, loc) {
+                    projection.reverse();
+                    return Some(Place { local, projection: self.tcx.mk_place_elems(&projection) });
+                }
+                // A dereference can only appear at the root of a place.
+                if proj == PlaceElem::Deref {
+                    return None;
+                }
             } else {
                 return None;
             }
@@ -2275,11 +2459,13 @@ impl<'tcx> VnState<'_, '_, 'tcx> {
     /// If there is a local which is assigned `index`, and its assignment strictly dominates `loc`,
     /// return it. If you used this local, add it to `reused_locals` to remove storage statements.
     fn try_as_local(&mut self, index: VnIndex, loc: Location) -> Option<Local> {
-        let other = self.rev_locals.get(index)?;
-        other
-            .iter()
-            .find(|&&other| self.ssa.assignment_dominates(&self.dominators, other, loc))
-            .copied()
+        let (mut local, _) = self.rev_locals[index]?;
+        loop {
+            if self.ssa.assignment_dominates(self.dominators, local, loc) {
+                return Some(local);
+            }
+            local = self.next_local[local]?;
+        }
     }
 }
 
@@ -2310,7 +2496,12 @@ impl<'tcx> MutVisitor<'tcx> for VnState<'_, '_, 'tcx> {
         if let Some(value) = value {
             // FIXME: Is it correct to make these retagging assignments?
             if let Some(const_) = self.try_as_constant(value) {
-                *rvalue = Rvalue::Use(Operand::Constant(Box::new(const_)), WithRetag::Yes);
+                if let Rvalue::Use(operand, retag) = rvalue {
+                    Self::set_constant(operand, const_);
+                    *retag = WithRetag::Yes;
+                } else {
+                    *rvalue = Rvalue::Use(Operand::Constant(Box::new(const_)), WithRetag::Yes);
+                }
             } else if let Some(place) = self.try_as_place(value, location, false)
                 && !matches!(rvalue, Rvalue::Use(Operand::Move(p) | Operand::Copy(p), _) if p == &place)
             {

@@ -27,3 +27,15 @@ pub fn at_cast_limit(x: u32) -> u8 {
 pub fn over_cast_limit(x: u32) -> u8 {
     budget::extra_step(x & 255)
 }
+
+pub fn passthrough(x: u32) -> u32 {
+    budget::identity(x)
+}
+
+pub fn terminal() -> ! {
+    budget::diverge()
+}
+
+pub fn prefix(x: u32) -> u32 {
+    budget::prefix_call(x)
+}
