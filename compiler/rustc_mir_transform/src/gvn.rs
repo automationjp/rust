@@ -660,8 +660,11 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 else {
                     return None;
                 };
-                let fields =
-                    fields.iter().map(|&f| self.eval_to_const(f)).collect::<Option<Vec<_>>>()?;
+                // Check every field before allocating the destination. The
+                // evaluation cache already holds the operands for the copy.
+                for &field in *fields {
+                    self.eval_to_const(field)?;
+                }
                 let variant = if ty.ty.is_enum() { Some(variant) } else { None };
                 let dest = self.ecx.allocate(ty, MemoryKind::Stack).discard_err()?;
                 let variant_dest = if let Some(variant) = variant {
@@ -669,7 +672,8 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 } else {
                     dest.clone()
                 };
-                for (field_index, op) in fields.into_iter().enumerate() {
+                for (field_index, &field) in fields.iter().enumerate() {
+                    let op = self.evaluated[field]??;
                     let field_dest = self
                         .ecx
                         .project_field(&variant_dest, FieldIdx::from_usize(field_index))
