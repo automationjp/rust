@@ -36,41 +36,33 @@ impl<'tcx> crate::MirPass<'tcx> for CopyProp {
         debug!(borrowed_locals = ?ssa.borrowed_locals());
         debug!(copy_classes = ?ssa.copy_classes());
 
-        let mut any_replacement = false;
-        // Locals that participate in copy propagation either as a source or a destination.
+        let mut copies = ssa
+            .copy_classes()
+            .iter_enumerated()
+            .filter_map(|(local, &head)| (local != head).then_some((local, head)));
+        let Some(first) = copies.next() else { return };
+
+        // Only allocate the replacement sets once a nontrivial class is found.
+        // Record both ends and the initial storage removals in the same walk.
         let mut unified = DenseBitSet::new_empty(body.local_decls.len());
-
-        for (local, &head) in ssa.copy_classes().iter_enumerated() {
-            if local != head {
-                any_replacement = true;
-                unified.insert(head);
-                unified.insert(local);
-            }
-        }
-
-        if !any_replacement {
-            return;
-        }
-
-        // When emitting storage statements, we want to retain the head locals' storage statements,
-        // as this enables better optimizations. For each local use location, we mark the head for storage removal
-        // only if the head might be uninitialized at that point, or if the local is borrowed
-        // (since we cannot easily determine when it's used).
-        let storage_to_remove = if tcx.sess.emit_lifetime_markers() {
-            let mut storage_to_remove = DenseBitSet::new_empty(body.local_decls.len());
-
-            // If the local is borrowed, we cannot easily determine if it is used, so we have to remove the storage statements.
-            let borrowed_locals = ssa.borrowed_locals();
-
-            for (local, &head) in ssa.copy_classes().iter_enumerated() {
-                if local != head {
-                    storage_to_remove.insert(local);
-                    if borrowed_locals.contains(local) {
-                        storage_to_remove.insert(head);
-                    }
+        let mut storage_to_remove = tcx
+            .sess
+            .emit_lifetime_markers()
+            .then(|| DenseBitSet::new_empty(body.local_decls.len()));
+        for (local, head) in std::iter::once(first).chain(copies) {
+            unified.insert(head);
+            unified.insert(local);
+            if let Some(remove) = &mut storage_to_remove {
+                remove.insert(local);
+                // Borrowed copies can keep their heads live past the original storage range.
+                if ssa.borrowed_locals().contains(local) {
+                    remove.insert(head);
                 }
             }
+        }
 
+        // Keep the head's storage markers unless a use might precede initialization.
+        let storage_to_remove = if let Some(storage_to_remove) = storage_to_remove {
             let maybe_uninit = MaybeUninitializedLocals
                 .iterate_to_fixpoint(tcx, body, Some("mir_opt::copy_prop"))
                 .into_results_cursor(body);
