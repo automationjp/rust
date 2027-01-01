@@ -284,3 +284,50 @@ pub fn six_digits(x: u32) -> Option<u8> {
         .sum();
     Some(((11 - value % 11) % 10) as u8)
 }
+
+pub fn typed(x: u32) -> Option<u8> {
+    if x > 65535 {
+        return None;
+    }
+    let sum: u32 = [4096, 256, 16, 1]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(d, w)| -> u32 { (x / d % 16) * w })
+        .sum();
+    Some((sum % 17) as u8)
+}
+
+pub fn explicit_return(x: u32) -> u32 {
+    [1u32, 10, 100, 1000]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(d, w)| {
+            return (x / d % 10) * w;
+        })
+        .sum()
+}
+
+pub fn returned_call(x: u32) -> Option<u8> {
+    if x > 65535 {
+        return None;
+    }
+    let sum: u32 = [4096, 256, 16, 1, 1024]
+        .into_iter()
+        .zip([7, 5, 3, 1, 6])
+        .map(|(d, w)| {
+            return digit(x, d, w);
+        })
+        .sum();
+    Some((sum % 17) as u8)
+}
+
+pub fn prepared_lane(x: u32) -> u32 {
+    [1u32, 10, 100, 1000]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(d, w)| {
+            let value = digit(x, d, w);
+            value * w
+        })
+        .sum()
+}

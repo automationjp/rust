@@ -49,3 +49,12 @@ pub fn overloaded(x: u32) -> Option<u8> {
 pub fn digits(x: u32) -> (Option<u8>, Option<u8>) {
     (weights::five_digits(x), weights::six_digits(x))
 }
+
+pub fn closure_blocks(x: u32) -> (Option<u8>, u32, Option<u8>, u32) {
+    (
+        weights::typed(x),
+        weights::explicit_return(x),
+        weights::returned_call(x),
+        weights::prepared_lane(x),
+    )
+}

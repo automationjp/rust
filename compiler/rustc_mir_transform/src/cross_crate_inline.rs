@@ -405,6 +405,28 @@ fn cheap_divisor(n: u128, guarded_avx2: bool) -> bool {
     (1..=u128::from(u32::MAX)).contains(&n) && (!guarded_avx2 || n.is_power_of_two())
 }
 
+// Treat expression and explicitly typed closure bodies alike. Leave blocks
+// with other statements intact, as the tail can hide calls in the prefix.
+fn mapper_result<'hir>(mut expr: &'hir hir::Expr<'hir>) -> &'hir hir::Expr<'hir> {
+    loop {
+        expr = match expr.kind {
+            hir::ExprKind::Ret(Some(value)) => value,
+            hir::ExprKind::Block(block, _) if !block.targeted_by_break => {
+                match (block.stmts, block.expr) {
+                    ([], Some(tail)) => tail,
+                    ([hir::Stmt { kind: hir::StmtKind::Semi(ret), .. }], None)
+                        if matches!(ret.kind, hir::ExprKind::Ret(_)) =>
+                    {
+                        ret
+                    }
+                    _ => return expr,
+                }
+            }
+            _ => return expr,
+        };
+    }
+}
+
 // Avoid duplicating calls or expensive loop bodies hidden inside the mapper.
 fn simple_lane_mapper(
     tcx: TyCtxt<'_>,
@@ -472,7 +494,7 @@ fn simple_lane_mapper(
     }
     // Guarded candidates need built-in arithmetic throughout the mapper.
     let guarded = guarded_avx2 || matches!(tcx.sess.opts.optimize, OptLevel::More);
-    simple(body.value, 3, &lanes, guarded.then(|| tcx.typeck(mapper)), guarded_avx2)
+    simple(mapper_result(body.value), 3, &lanes, guarded.then(|| tcx.typeck(mapper)), guarded_avx2)
 }
 
 // Unrolling a mapper that only forwards its inputs to a noinline function
@@ -482,12 +504,7 @@ fn forwards_to_noinline(tcx: TyCtxt<'_>, capture: Ty<'_>) -> bool {
     let ty::Closure(mapper, _) = capture.kind() else { return false };
     let Some(mapper) = mapper.as_local() else { return false };
     let Some(body) = tcx.hir_maybe_body_owned_by(mapper) else { return false };
-    let expr = match body.value.kind {
-        hir::ExprKind::Block(block, _) if block.stmts.is_empty() => {
-            block.expr.unwrap_or(body.value)
-        }
-        _ => body.value,
-    };
+    let expr = mapper_result(body.value);
     let paths =
         |args: &[hir::Expr<'_>]| args.iter().all(|arg| matches!(arg.kind, hir::ExprKind::Path(_)));
     let (types, did, args) = match expr.kind {

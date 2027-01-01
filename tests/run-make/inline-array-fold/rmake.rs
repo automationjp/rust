@@ -45,6 +45,10 @@ fn main() {
             .stdout_utf8();
         let local = |name: &str| items.contains(&format!("MONO_ITEM fn weights::{name} @@"));
         assert_eq!(local("weighted"), guarded, "{items}");
+        assert_eq!(local("typed"), guarded, "{items}");
+        assert_eq!(local("explicit_return"), lanes, "{items}");
+        assert!(!local("returned_call"), "{items}");
+        assert!(!local("prepared_lane"), "{items}");
         assert_eq!(local("product"), guarded, "{items}");
         for name in [
             "guarded_decimal",
