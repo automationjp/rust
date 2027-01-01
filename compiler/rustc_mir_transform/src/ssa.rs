@@ -218,7 +218,9 @@ impl SsaLocals {
 
     /// Compute the equivalence classes for locals, based on copy statements.
     ///
-    /// The returned vector maps each local to the one it copies. In the following case:
+    /// An empty slice represents the identity mapping. Only index the slice
+    /// after finding a nontrivial class. Otherwise it maps each local to its
+    /// representative. In the following case:
     ///   _a = &mut _0
     ///   _b = move? _a
     ///   _c = move? _a
@@ -368,7 +370,7 @@ fn compute_copy_classes(
     body: &Body<'_>,
     mut direct_uses: Option<&mut IndexSlice<Local, u32>>,
 ) {
-    let mut copies = IndexVec::from_fn_n(|l| l, body.local_decls.len());
+    let mut copies = IndexVec::<Local, Local>::default();
 
     for (local, rvalue, _) in ssa.assignments(body) {
         let Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _) = rvalue else {
@@ -390,7 +392,7 @@ fn compute_copy_classes(
 
         // We visit in `assignment_order`, i.e. reverse post-order, so `rhs` has been
         // visited before `local`, and we just have to copy the representing local.
-        let head = copies[rhs];
+        let head = if copies.is_empty() { rhs } else { copies[rhs] };
 
         // When propagating from `head` to `local` we need to ensure that changes to the address
         // are not observable, so at most one the locals involved can be borrowed. Additionally, we
@@ -401,13 +403,15 @@ fn compute_copy_classes(
             continue;
         }
 
+        // Returning a temporary renames its entire class. Arguments cannot
+        // be renamed, so reject those before constructing the mapping.
+        if local == RETURN_PLACE && body.local_kind(head) != LocalKind::Temp {
+            continue;
+        }
+        if copies.is_empty() {
+            copies = IndexVec::from_fn_n(|l| l, body.local_decls.len());
+        }
         if local == RETURN_PLACE {
-            // `_0` is special, we cannot rename it. Instead, rename the class of `rhs` to
-            // `RETURN_PLACE`. This is only possible if the class head is a temporary, not an
-            // argument.
-            if body.local_kind(head) != LocalKind::Temp {
-                continue;
-            }
             for h in copies.iter_mut() {
                 if *h == head {
                     *h = RETURN_PLACE;
@@ -429,7 +433,7 @@ fn compute_copy_classes(
     for &head in copies.iter() {
         assert_eq!(copies[head], head);
     }
-    debug_assert_eq!(copies[RETURN_PLACE], RETURN_PLACE);
+    debug_assert!(copies.is_empty() || copies[RETURN_PLACE] == RETURN_PLACE);
 
     ssa.copy_classes = copies;
 }
