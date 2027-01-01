@@ -268,10 +268,15 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
                 }
                 None => return None,
             };
-            // Keep the cast and propagate the bounds only if every value fits.
-            // Truncating just the endpoints could hide a wrap inside the range.
+            // Truncation translates the whole interval by the same amount
+            // if all discarded bits agree. Two fitting endpoints alone do
+            // not rule out a wrap between them.
             let max = rustc_abi::Size::from_bits(dst_width).unsigned_int_max();
-            return (range.start <= range.end && range.end <= max).then_some((input, range, false));
+            if range.start > range.end || (range.start ^ range.end) > max {
+                return None;
+            }
+            let range = WrappingRange { start: range.start & max, end: range.end & max };
+            return Some((input, range, false));
         }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };
         if !self.ranges.is_empty()
