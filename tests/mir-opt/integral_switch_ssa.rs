@@ -18,3 +18,15 @@ pub fn returned(f: fn() -> u8) -> u8 {
 pub fn joined(flag: bool, a: u8, b: u8) -> u8 {
     if (if flag { a } else { b }) == 3 { 7 } else { 11 }
 }
+
+// Subsequent uses of the call result do not prevent rewriting the switch.
+// CHECK-LABEL: fn reused(
+// CHECK: [[VAL:_[0-9]+]] = move {{_[0-9]+}}() ->
+// CHECK: [[INPUT2:_[0-9]+]] = copy [[VAL]];
+// CHECK: = Eq(copy [[INPUT2]], const 5_u8);
+// CHECK: switchInt(copy [[INPUT2]]) -> [5:
+// CHECK: _0 = copy [[VAL]];
+pub fn reused(f: fn() -> u8) -> u8 {
+    let value = f();
+    if value == 5 { value } else { !value }
+}

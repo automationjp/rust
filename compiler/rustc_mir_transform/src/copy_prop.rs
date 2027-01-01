@@ -30,47 +30,63 @@ impl<'tcx> crate::MirPass<'tcx> for CopyProp {
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         debug!(def_id = ?body.source.def_id());
 
+        // Only direct local-to-local assignments can form a copy class.
+        // Look for the first candidate before computing SSA and dominators.
+        if !body.basic_blocks.iter().any(|data| {
+            data.statements.iter().any(|stmt| {
+                let Some((dest, Rvalue::Use(operand, _))) = stmt.kind.as_assign() else {
+                    return false;
+                };
+                dest.as_local().is_some() && operand.place().is_some_and(|p| p.as_local().is_some())
+            })
+        }) {
+            return;
+        }
+
         let typing_env = body.typing_env(tcx);
-        let ssa = SsaLocals::new(tcx, body, typing_env);
+        let ssa = SsaLocals::new(tcx, body, typing_env, None);
 
         debug!(borrowed_locals = ?ssa.borrowed_locals());
         debug!(copy_classes = ?ssa.copy_classes());
 
-        let mut any_replacement = false;
-        // Locals that participate in copy propagation either as a source or a destination.
+        let mut copies = ssa
+            .copy_classes()
+            .iter_enumerated()
+            .filter_map(|(local, &head)| (local != head).then_some((local, head)));
+        let Some(first) = copies.next() else { return };
+
+        // Only allocate the replacement sets once a nontrivial class is found.
+        // Record both ends and the initial storage removals in the same walk.
         let mut unified = DenseBitSet::new_empty(body.local_decls.len());
-
-        for (local, &head) in ssa.copy_classes().iter_enumerated() {
-            if local != head {
-                any_replacement = true;
-                unified.insert(head);
-                unified.insert(local);
-            }
-        }
-
-        if !any_replacement {
-            return;
-        }
-
-        // When emitting storage statements, we want to retain the head locals' storage statements,
-        // as this enables better optimizations. For each local use location, we mark the head for storage removal
-        // only if the head might be uninitialized at that point, or if the local is borrowed
-        // (since we cannot easily determine when it's used).
-        let storage_to_remove = if tcx.sess.emit_lifetime_markers() {
-            let mut storage_to_remove = DenseBitSet::new_empty(body.local_decls.len());
-
-            // If the local is borrowed, we cannot easily determine if it is used, so we have to remove the storage statements.
-            let borrowed_locals = ssa.borrowed_locals();
-
-            for (local, &head) in ssa.copy_classes().iter_enumerated() {
-                if local != head {
-                    storage_to_remove.insert(local);
-                    if borrowed_locals.contains(local) {
-                        storage_to_remove.insert(head);
-                    }
+        let mut storage_to_remove = tcx
+            .sess
+            .emit_lifetime_markers()
+            .then(|| DenseBitSet::new_empty(body.local_decls.len()));
+        for (local, head) in std::iter::once(first).chain(copies) {
+            unified.insert(head);
+            unified.insert(local);
+            if let Some(remove) = &mut storage_to_remove {
+                remove.insert(local);
+                // Borrowed copies can keep their heads live past the original storage range.
+                if ssa.borrowed_locals().contains(local) {
+                    remove.insert(head);
                 }
             }
+        }
 
+        // The checker only changes which StorageLive/Dead statements we remove.
+        // If no unified head has a marker left to decide, using `unified` directly
+        // has the same effect. StorageAlloc is handled independently by Replacer.
+        let storage_to_remove = if let Some(storage_to_remove) = storage_to_remove
+            && body.basic_blocks.iter().any(|data| {
+                data.statements.iter().any(|stmt| {
+                    matches!(
+                        stmt.kind,
+                        StatementKind::StorageLive(local) | StatementKind::StorageDead(local)
+                            if unified.contains(local) && !storage_to_remove.contains(local)
+                    )
+                })
+            }) {
             let maybe_uninit = MaybeUninitializedLocals
                 .iterate_to_fixpoint(tcx, body, Some("mir_opt::copy_prop"))
                 .into_results_cursor(body);

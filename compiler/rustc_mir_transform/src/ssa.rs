@@ -17,27 +17,44 @@ use rustc_mir_dataflow::Analysis;
 use rustc_span::bug;
 use tracing::{debug, instrument, trace};
 
+/// Materialize the set only when a local's address is observed. The three
+/// SSA collectors use the same visitor, including when no borrow is found.
+#[derive(Debug, Default)]
+pub(super) struct BorrowedLocals(Option<DenseBitSet<Local>>);
+
+impl BorrowedLocals {
+    #[inline]
+    fn insert(&mut self, local: Local, num_locals: usize) {
+        self.0.get_or_insert_with(|| DenseBitSet::new_empty(num_locals)).insert(local);
+    }
+
+    fn iter(&self) -> impl Iterator<Item = Local> {
+        self.0.iter().flat_map(|set| set.iter())
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, local: Local) -> bool {
+        self.0.as_ref().is_some_and(|set| set.contains(local))
+    }
+}
+
 pub(super) struct SsaLocals {
     /// Assignments to each local. This defines whether the local is SSA.
     assignments: IndexVec<Local, Set1<DefLocation>>,
-    /// We visit the body in reverse postorder, to ensure each local is assigned before it is used.
-    /// We remember the order in which we saw the assignments to compute the SSA values in a single
-    /// pass.
+    /// SSA assignment statements in reverse postorder. Arguments and call
+    /// returns can be copy sources but have no rvalue to process.
     assignment_order: Vec<Local>,
     /// Copy equivalence classes between locals. See `copy_classes` for documentation.
     copy_classes: IndexVec<Local, Local>,
-    /// Number of "direct" uses of each local, i.e. uses that are not dereferences.
-    /// We ignore non-uses (Storage statements, debuginfo).
-    direct_uses: IndexVec<Local, u32>,
     /// Set of SSA locals that are immutably borrowed.
-    borrowed_locals: DenseBitSet<Local>,
+    borrowed_locals: BorrowedLocals,
 }
 
 /// SSA status and direct use counts before copy-class elision. Range
 /// propagation rewrites operands in copy assignments too, so they count.
 pub(super) struct SsaUses {
     assignments: IndexVec<Local, Set1<DefLocation>>,
-    direct_uses: IndexVec<Local, u32>,
+    direct_uses: IndexVec<Local, u8>,
 }
 
 impl SsaUses {
@@ -48,7 +65,7 @@ impl SsaUses {
     ) -> Self {
         let mut direct_uses = IndexVec::from_elem(0, &body.local_decls);
         let assignments =
-            SsaVisitor::collect(tcx, body, typing_env, None, Some(&mut direct_uses)).assignments;
+            SsaVisitor::collect(tcx, body, typing_env, None, &mut direct_uses).assignments;
         Self { assignments, direct_uses }
     }
 
@@ -56,12 +73,12 @@ impl SsaUses {
         matches!(self.assignments[local], Set1::One(_))
     }
 
-    pub(super) fn num_direct_uses(&self, local: Local) -> u32 {
+    pub(super) fn num_direct_uses(&self, local: Local) -> u8 {
         self.direct_uses[local]
     }
 }
 
-/// GVN only needs definitions, without counting uses or grouping copies.
+/// SSA definitions without direct use counts or copy classes.
 pub(super) struct SsaDefinitions {
     assignments: IndexVec<Local, Set1<DefLocation>>,
 }
@@ -91,32 +108,48 @@ impl SsaDefinitions {
     }
 }
 
-impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
+trait CountUses: std::fmt::Debug {
+    fn record(&mut self, local: Local);
+}
+
+// Range propagation only distinguishes no uses, one use and repeated uses.
+impl CountUses for &mut IndexVec<Local, u8> {
+    fn record(&mut self, local: Local) {
+        self[local] = self[local].saturating_add(1);
+    }
+}
+
+// Reference propagation subtracts copies later and needs the exact count.
+impl CountUses for Option<&mut IndexSlice<Local, u32>> {
+    fn record(&mut self, local: Local) {
+        if let Some(uses) = self {
+            uses[local] += 1;
+        }
+    }
+}
+
+impl<'a, 'tcx, C: CountUses> SsaVisitor<'a, 'tcx, C> {
     fn collect(
         tcx: TyCtxt<'tcx>,
         body: &'a Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
         assignment_order: Option<&'a mut Vec<Local>>,
-        direct_uses: Option<&'a mut IndexSlice<Local, u32>>,
+        direct_uses: C,
     ) -> Self {
         let assignments = IndexVec::from_elem(Set1::Empty, &body.local_decls);
         let dominators = body.basic_blocks.dominators();
 
-        let borrowed_locals = DenseBitSet::new_empty(body.local_decls.len());
         let mut visitor = SsaVisitor {
             body,
             assignments,
             assignment_order,
             dominators,
             direct_uses,
-            borrowed_locals,
+            borrowed_locals: BorrowedLocals::default(),
         };
 
         for local in body.args_iter() {
             visitor.assignments[local] = Set1::One(DefLocation::Argument);
-            if let Some(order) = &mut visitor.assignment_order {
-                order.push(local);
-            }
         }
 
         // For SSA assignments, a RPO visit will see the assignment before it sees any use.
@@ -152,19 +185,21 @@ impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
 }
 
 impl SsaLocals {
+    /// Reference propagation also needs counts of direct uses outside
+    /// copy statements. Copy propagation needs only the classes themselves.
     pub(super) fn new<'tcx>(
         tcx: TyCtxt<'tcx>,
         body: &Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
+        mut direct_uses: Option<&mut IndexSlice<Local, u32>>,
     ) -> SsaLocals {
-        let mut assignment_order = Vec::with_capacity(body.local_decls.len());
-        let mut direct_uses = IndexVec::from_elem(0, &body.local_decls);
+        let mut assignment_order = Vec::with_capacity(body.local_decls.len() - body.arg_count);
         let SsaVisitor { assignments, borrowed_locals, .. } = SsaVisitor::collect(
             tcx,
             body,
             typing_env,
             Some(&mut assignment_order),
-            Some(&mut direct_uses),
+            direct_uses.as_deref_mut(),
         );
         assignment_order.retain(|&local| matches!(assignments[local], Set1::One(_)));
         debug!(?assignment_order);
@@ -172,30 +207,16 @@ impl SsaLocals {
         let mut ssa = SsaLocals {
             assignments,
             assignment_order,
-            direct_uses,
             borrowed_locals,
             // This is filled by `compute_copy_classes`.
             copy_classes: IndexVec::default(),
         };
-        compute_copy_classes(&mut ssa, body);
+        compute_copy_classes(&mut ssa, body, direct_uses);
         ssa
-    }
-
-    pub(super) fn num_locals(&self) -> usize {
-        self.assignments.len()
-    }
-
-    pub(super) fn locals(&self) -> impl Iterator<Item = Local> {
-        self.assignments.indices()
     }
 
     pub(super) fn is_ssa(&self, local: Local) -> bool {
         matches!(self.assignments[local], Set1::One(_))
-    }
-
-    /// Return the number of uses if a local that are not "Deref".
-    pub(super) fn num_direct_uses(&self, local: Local) -> u32 {
-        self.direct_uses[local]
     }
 
     pub(super) fn assignments<'a, 'tcx>(
@@ -217,7 +238,9 @@ impl SsaLocals {
 
     /// Compute the equivalence classes for locals, based on copy statements.
     ///
-    /// The returned vector maps each local to the one it copies. In the following case:
+    /// An empty slice represents the identity mapping. Only index the slice
+    /// after finding a nontrivial class. Otherwise it maps each local to its
+    /// representative. In the following case:
     ///   _a = &mut _0
     ///   _b = move? _a
     ///   _c = move? _a
@@ -236,7 +259,7 @@ impl SsaLocals {
 
     /// Set of SSA locals that are immutably borrowed.
     #[inline]
-    pub(super) fn borrowed_locals(&self) -> &DenseBitSet<Local> {
+    pub(super) fn borrowed_locals(&self) -> &BorrowedLocals {
         &self.borrowed_locals
     }
 
@@ -268,18 +291,18 @@ impl SsaLocals {
     }
 }
 
-struct SsaVisitor<'a, 'tcx> {
+struct SsaVisitor<'a, 'tcx, C> {
     body: &'a Body<'tcx>,
     dominators: &'a Dominators<BasicBlock>,
     assignments: IndexVec<Local, Set1<DefLocation>>,
     // Only SsaLocals needs the order of definitions to build copy classes.
     assignment_order: Option<&'a mut Vec<Local>>,
-    direct_uses: Option<&'a mut IndexSlice<Local, u32>>,
+    direct_uses: C,
     // Track locals that are immutably borrowed, so we can check their type is `Freeze` later.
-    borrowed_locals: DenseBitSet<Local>,
+    borrowed_locals: BorrowedLocals,
 }
 
-impl SsaVisitor<'_, '_> {
+impl<C> SsaVisitor<'_, '_, C> {
     fn check_dominates(&mut self, local: Local, loc: Location) {
         let set = &mut self.assignments[local];
         let assign_dominates = match *set {
@@ -295,10 +318,10 @@ impl SsaVisitor<'_, '_> {
     }
 }
 
-impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
+impl<'tcx, C: CountUses> Visitor<'tcx> for SsaVisitor<'_, 'tcx, C> {
     fn visit_local(&mut self, local: Local, ctxt: PlaceContext, loc: Location) {
         if ctxt.may_observe_address() {
-            self.borrowed_locals.insert(local);
+            self.borrowed_locals.insert(local, self.body.local_decls.len());
         }
         match ctxt {
             PlaceContext::MutatingUse(MutatingUseContext::Projection)
@@ -311,9 +334,7 @@ impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
             // Shared borrows are checked for Freeze after the traversal.
             PlaceContext::NonMutatingUse(_) => {
                 self.check_dominates(local, loc);
-                if let Some(uses) = &mut self.direct_uses {
-                    uses[local] += 1;
-                }
+                self.direct_uses.record(local);
             }
             PlaceContext::NonUse(_) => {}
         }
@@ -340,7 +361,7 @@ impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
         {
             self.assignments[local].insert(location);
             if let Some(order) = &mut self.assignment_order
-                && let Set1::One(_) = self.assignments[local]
+                && let Set1::One(DefLocation::Assignment(_)) = self.assignments[local]
             {
                 // Only record if SSA-like, to avoid growing the vector needlessly.
                 order.push(local);
@@ -361,10 +382,13 @@ impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
     }
 }
 
-#[instrument(level = "trace", skip(ssa, body))]
-fn compute_copy_classes(ssa: &mut SsaLocals, body: &Body<'_>) {
-    let mut direct_uses = std::mem::take(&mut ssa.direct_uses);
-    let mut copies = IndexVec::from_fn_n(|l| l, body.local_decls.len());
+#[instrument(level = "trace", skip(ssa, body, direct_uses))]
+fn compute_copy_classes(
+    ssa: &mut SsaLocals,
+    body: &Body<'_>,
+    mut direct_uses: Option<&mut IndexSlice<Local, u32>>,
+) {
+    let mut copies = IndexVec::<Local, Local>::default();
 
     for (local, rvalue, _) in ssa.assignments(body) {
         let Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _) = rvalue else {
@@ -386,7 +410,7 @@ fn compute_copy_classes(ssa: &mut SsaLocals, body: &Body<'_>) {
 
         // We visit in `assignment_order`, i.e. reverse post-order, so `rhs` has been
         // visited before `local`, and we just have to copy the representing local.
-        let head = copies[rhs];
+        let head = if copies.is_empty() { rhs } else { copies[rhs] };
 
         // When propagating from `head` to `local` we need to ensure that changes to the address
         // are not observable, so at most one the locals involved can be borrowed. Additionally, we
@@ -397,13 +421,15 @@ fn compute_copy_classes(ssa: &mut SsaLocals, body: &Body<'_>) {
             continue;
         }
 
+        // Returning a temporary renames its entire class. Arguments cannot
+        // be renamed, so reject those before constructing the mapping.
+        if local == RETURN_PLACE && body.local_kind(head) != LocalKind::Temp {
+            continue;
+        }
+        if copies.is_empty() {
+            copies = IndexVec::from_fn_n(|l| l, body.local_decls.len());
+        }
         if local == RETURN_PLACE {
-            // `_0` is special, we cannot rename it. Instead, rename the class of `rhs` to
-            // `RETURN_PLACE`. This is only possible if the class head is a temporary, not an
-            // argument.
-            if body.local_kind(head) != LocalKind::Temp {
-                continue;
-            }
             for h in copies.iter_mut() {
                 if *h == head {
                     *h = RETURN_PLACE;
@@ -412,7 +438,9 @@ fn compute_copy_classes(ssa: &mut SsaLocals, body: &Body<'_>) {
         } else {
             copies[local] = head;
         }
-        direct_uses[rhs] -= 1;
+        if let Some(uses) = &mut direct_uses {
+            uses[rhs] -= 1;
+        }
     }
 
     debug!(?copies);
@@ -423,32 +451,25 @@ fn compute_copy_classes(ssa: &mut SsaLocals, body: &Body<'_>) {
     for &head in copies.iter() {
         assert_eq!(copies[head], head);
     }
-    debug_assert_eq!(copies[RETURN_PLACE], RETURN_PLACE);
+    debug_assert!(copies.is_empty() || copies[RETURN_PLACE] == RETURN_PLACE);
 
-    ssa.direct_uses = direct_uses;
     ssa.copy_classes = copies;
 }
 
 #[derive(Debug)]
 pub(crate) struct StorageLiveLocals {
-    /// Set of "StorageLive" statements for each local.
-    storage_live: IndexVec<Local, Set1<DefLocation>>,
+    storage_live: IndexVec<Local, u8>,
 }
 
 impl StorageLiveLocals {
-    pub(crate) fn new(
-        body: &Body<'_>,
-        always_storage_live_locals: &DenseBitSet<Local>,
-    ) -> StorageLiveLocals {
-        let mut storage_live = IndexVec::from_elem(Set1::Empty, &body.local_decls);
-        for local in always_storage_live_locals.iter() {
-            storage_live[local] = Set1::One(DefLocation::Argument);
-        }
-        for (block, bbdata) in body.basic_blocks.iter_enumerated() {
-            for (statement_index, statement) in bbdata.statements.iter().enumerate() {
+    pub(crate) fn new(body: &Body<'_>) -> StorageLiveLocals {
+        // Only marked locals reach this check. Each statement is visited
+        // once, so we can count distinct markers without storing locations.
+        let mut storage_live = IndexVec::from_elem(0_u8, &body.local_decls);
+        for bbdata in body.basic_blocks.iter() {
+            for statement in &bbdata.statements {
                 if let StatementKind::StorageLive(local) = statement.kind {
-                    storage_live[local]
-                        .insert(DefLocation::Assignment(Location { block, statement_index }));
+                    storage_live[local] = storage_live[local].saturating_add(1);
                 }
             }
         }
@@ -458,7 +479,7 @@ impl StorageLiveLocals {
 
     #[inline]
     pub(crate) fn has_single_storage(&self, local: Local) -> bool {
-        matches!(self.storage_live[local], Set1::One(_))
+        self.storage_live[local] == 1
     }
 }
 
@@ -521,4 +542,22 @@ impl<'tcx> Analysis<'tcx> for MaybeUninitializedLocals {
             }
         });
     }
+}
+
+#[test]
+fn borrowed_locals_across_words() {
+    let mut set = BorrowedLocals::default();
+    let low = Local::from_usize(0);
+    let high = Local::from_usize(128);
+
+    assert!(!set.contains(high));
+    assert_eq!(set.iter().count(), 0);
+    assert!(set.0.is_none());
+
+    set.insert(high, 129);
+    set.insert(low, 129);
+    set.insert(high, 129);
+    assert!(set.contains(high));
+    assert!(!set.contains(Local::from_usize(64)));
+    assert_eq!(set.iter().collect::<Vec<_>>(), [low, high]);
 }

@@ -175,7 +175,8 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             }
             _ => return,
         };
-        let Some((test, rhs)) = data.statements.last().and_then(|stmt| stmt.kind.as_assign()) else {
+        let Some((test, rhs)) = data.statements.last().and_then(|stmt| stmt.kind.as_assign())
+        else {
             return;
         };
         if test.as_local().is_none() || discr.place() != Some(*test) || !self.is_ssa(*test) {
@@ -187,6 +188,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         let source = Location { block: bb, statement_index: data.statements.len() };
         let prior = self.get_range(&input, source);
         // Only record facts for an edge that is the sole entry to its target.
+        let unsigned = matches!(self.local_decls[input.local].ty.kind(), ty::Uint(_));
         let mut record = |outcome: bool, start, end| {
             let Some(target) = (if outcome == expected { Some(hit) } else { miss }) else {
                 return;
@@ -201,6 +203,19 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         };
         if matches!(op, BinOp::Eq | BinOp::Ne) {
             record(op == BinOp::Eq, bits, bits);
+            // Excluding an endpoint keeps the interval contiguous. For an
+            // interior value the unequal edge would need two disjoint ranges.
+            if unsigned {
+                let WrappingRange { start, end } =
+                    prior.unwrap_or(WrappingRange { start: 0, end: max });
+                if start < end {
+                    if bits == start {
+                        record(op == BinOp::Ne, start + 1, end);
+                    } else if bits == end {
+                        record(op == BinOp::Ne, start, end - 1);
+                    }
+                }
+            }
         } else if let Some((lower, last)) = split_unsigned(op, bits, max) {
             record(lower, 0, last);
             record(!lower, last + 1, max);
@@ -253,12 +268,83 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
                 }
                 None => return None,
             };
-            // Keep the cast and propagate the bounds only if every value fits.
-            // Truncating just the endpoints could hide a wrap inside the range.
+            // Truncation translates the whole interval by the same amount
+            // if all discarded bits agree. Two fitting endpoints alone do
+            // not rule out a wrap between them.
             let max = rustc_abi::Size::from_bits(dst_width).unsigned_int_max();
-            return (range.start <= range.end && range.end <= max).then_some((input, range, false));
+            if range.start > range.end || (range.start ^ range.end) > max {
+                return None;
+            }
+            let range = WrappingRange { start: range.start & max, end: range.end & max };
+            return Some((input, range, false));
+        }
+        if let Rvalue::UnaryOp(UnOp::Not, operand) = rhs {
+            let input = operand.place()?;
+            let range = self.get_range(&input, location)?;
+            let ty::Uint(uint) = self.local_decls[input.as_local()?].ty.kind() else {
+                return None;
+            };
+            if range.start > range.end {
+                return None;
+            }
+            // Unsigned complement reverses order within the operand width.
+            let width =
+                uint.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+            let max = rustc_abi::Size::from_bits(width).unsigned_int_max();
+            let range = WrappingRange { start: max ^ range.end, end: max ^ range.start };
+            return Some((input, range, false));
         }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };
+        if matches!(op, BinOp::Shr | BinOp::Shl)
+            && let (Some(left), Some(right)) = (args.0.place(), args.1.place())
+        {
+            let count = self.get_range(&right, location)?;
+            if !matches!(self.local_decls[right.as_local()?].ty.kind(), ty::Uint(_)) {
+                return None;
+            }
+            let ty::Uint(uint) = self.local_decls[left.as_local()?].ty.kind() else {
+                return None;
+            };
+            let width =
+                uint.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+            let size = rustc_abi::Size::from_bits(width);
+            let input =
+                self.get_range(&left, location).unwrap_or_else(|| WrappingRange::full(size));
+            return Some((left, shift_range(*op, input, count, width)?, false));
+        }
+        if !self.ranges.is_empty()
+            && matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitOr | BinOp::BitXor | BinOp::BitAnd
+            )
+            && let (Some(left), Some(right)) = (args.0.place(), args.1.place())
+        {
+            let ty = self.local_decls[left.as_local()?].ty;
+            let ty::Uint(uint) = ty.kind() else { return None };
+            if ty != self.local_decls[right.as_local()?].ty {
+                return None;
+            }
+            let left_range = self.get_range(&left, location);
+            // A mask bounds AND from above and a tag bounds OR from
+            // below, even if the other input is completely unknown.
+            if left_range.is_none() && !matches!(op, BinOp::BitAnd | BinOp::BitOr) {
+                return None;
+            }
+            let right_range = self.get_range(&right, location);
+            let width =
+                uint.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+            let max = rustc_abi::Size::from_bits(width).unsigned_int_max();
+            let range = match (left_range, right_range) {
+                (Some(a), Some(b)) => pair_range(*op, a, b, max)?,
+                (Some(r), None) | (None, Some(r)) if r.start <= r.end => match op {
+                    BinOp::BitAnd if r.end < max => WrappingRange { start: 0, end: r.end },
+                    BinOp::BitOr if r.start > 0 => WrappingRange { start: r.start, end: max },
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            return Some((left, range, false));
+        }
         if matches!(
             op,
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::BitOr | BinOp::BitXor
@@ -294,6 +380,25 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
                 offset_range(*op, prior, bits, constant_left, n.size().unsigned_int_max())?
             };
             return Some((input, range, false));
+        }
+        if matches!(op, BinOp::Div | BinOp::Rem)
+            && let (Some(left), Some(right)) = (args.0.place(), args.1.place())
+        {
+            // A bounded divisor is enough to bound a remainder even when
+            // nothing is known about the dividend. Keep both operands and
+            // the division-by-zero check intact.
+            let divisor = self.get_range(&right, location)?;
+            let ty = self.local_decls[right.as_local()?].ty;
+            let ty::Uint(uint) = ty.kind() else { return None };
+            if ty != self.local_decls[left.as_local()?].ty {
+                return None;
+            }
+            let dividend = self.get_range(&left, location).unwrap_or_else(|| {
+                let width =
+                    uint.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+                WrappingRange::full(rustc_abi::Size::from_bits(width))
+            });
+            return Some((left, division_range(*op, dividend, divisor)?, false));
         }
         if !matches!(op, BinOp::Rem | BinOp::Div | BinOp::BitAnd | BinOp::Shr) {
             return None;
@@ -380,6 +485,38 @@ fn split_unsigned(op: BinOp, bits: u128, max: u128) -> Option<(bool, u128)> {
     Some((matches!(op, BinOp::Lt | BinOp::Le), last))
 }
 
+// Each explicit case excludes a value on the fallback edge. Only consecutive
+// exclusions at either end tighten a nonwrapping interval. With fewer than 16
+// targets, two small masks suffice even if the cases are out of order.
+fn otherwise_range(
+    input: WrappingRange,
+    values: impl Iterator<Item = u128>,
+) -> Option<WrappingRange> {
+    let WrappingRange { start, end } = input;
+    if start > end {
+        return None;
+    }
+    let mut low = 0_u16;
+    let mut high = 0_u16;
+    for value in values {
+        if value < start || value > end {
+            continue;
+        }
+        if value - start < 16 {
+            low |= 1 << (value - start);
+        }
+        if end - value < 16 {
+            high |= 1 << (end - value);
+        }
+    }
+    if (low | high) & 1 == 0 {
+        return None;
+    }
+    let start = start.checked_add(u128::from(low.trailing_ones()))?;
+    let end = end.checked_sub(u128::from(high.trailing_ones()))?;
+    (start <= end).then_some(WrappingRange { start, end })
+}
+
 fn narrow_range(prior: Option<WrappingRange>, next: WrappingRange) -> Option<WrappingRange> {
     let Some(old) = prior else { return Some(next) };
     if old.start > old.end {
@@ -388,6 +525,95 @@ fn narrow_range(prior: Option<WrappingRange>, next: WrappingRange) -> Option<Wra
     let start = old.start.max(next.start);
     let end = old.end.min(next.end);
     (start <= end).then_some(WrappingRange { start, end })
+}
+
+// The count can have a different width. Reject any shift requiring
+// masking, and any left shift that could discard a significant bit.
+fn shift_range(
+    op: BinOp,
+    input: WrappingRange,
+    count: WrappingRange,
+    width: u64,
+) -> Option<WrappingRange> {
+    if input.start > input.end || count.start > count.end || count.end >= u128::from(width) {
+        return None;
+    }
+    match op {
+        BinOp::Shr => {
+            Some(WrappingRange { start: input.start >> count.end, end: input.end >> count.start })
+        }
+        BinOp::Shl => {
+            let max = rustc_abi::Size::from_bits(width).unsigned_int_max();
+            if input.end > max >> count.end {
+                return None;
+            }
+            Some(WrappingRange { start: input.start << count.start, end: input.end << count.end })
+        }
+        _ => None,
+    }
+}
+
+// Unsigned division increases with the dividend and decreases with the
+// divisor. Remainders can wrap at any multiple, so do not divide endpoints.
+fn division_range(op: BinOp, a: WrappingRange, b: WrappingRange) -> Option<WrappingRange> {
+    if b.start == 0 || b.start > b.end || a.start > a.end {
+        return None;
+    }
+    match op {
+        BinOp::Div => Some(WrappingRange { start: a.start / b.end, end: a.end / b.start }),
+        BinOp::Rem if a.end < b.start => Some(a),
+        BinOp::Rem => {
+            // If even the extreme quotients agree, every remainder has
+            // the form x - q*y with the same q. In particular q*b.end
+            // is at most a.start, so neither product can overflow.
+            if a.start >= b.end {
+                let q = a.start / b.end;
+                if q == a.end / b.start {
+                    return Some(WrappingRange {
+                        start: a.start - q * b.end,
+                        end: a.end - q * b.start,
+                    });
+                }
+            }
+            Some(WrappingRange { start: 0, end: a.end.min(b.end - 1) })
+        }
+        _ => None,
+    }
+}
+
+// Two independently bounded indices, such as a row offset and a column.
+// Keep the operation and its moves. Reject any possible wrap, including
+// arithmetic overflowing u128 while computing the bound itself.
+fn pair_range(op: BinOp, a: WrappingRange, b: WrappingRange, max: u128) -> Option<WrappingRange> {
+    if a.start > a.end || b.start > b.end {
+        return None;
+    }
+    let (start, end) = match op {
+        BinOp::Add => (a.start.checked_add(b.start)?, a.end.checked_add(b.end)?),
+        BinOp::Sub => (a.start.checked_sub(b.end)?, a.end.checked_sub(b.start)?),
+        BinOp::Mul => (a.start.checked_mul(b.start)?, a.end.checked_mul(b.end)?),
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+            // Only the common prefixes are fixed. Applying a bitwise
+            // operator just to the endpoints can miss interior extrema.
+            let va = variable_bits(a.start, a.end);
+            let vb = variable_bits(b.start, b.end);
+            let fixed_a = a.start & !va;
+            let fixed_b = b.start & !vb;
+            let high_a = a.start | va;
+            let high_b = b.start | vb;
+            match op {
+                BinOp::BitAnd => (fixed_a & fixed_b, (high_a & high_b).min(a.end).min(b.end)),
+                BinOp::BitOr => ((fixed_a | fixed_b).max(a.start).max(b.start), high_a | high_b),
+                _ => {
+                    let variable = va | vb;
+                    let bits = a.start ^ b.start;
+                    (bits & !variable, bits | variable)
+                }
+            }
+        }
+        _ => return None,
+    };
+    (end <= max).then_some(WrappingRange { start, end })
 }
 
 // Reject the entire interval if any result would wrap at the target width.
@@ -412,14 +638,26 @@ fn offset_range(
             let tag = |v| if op == BinOp::BitOr { v | n } else { v ^ n };
             Some(WrappingRange { start: tag(start), end: tag(end) })
         }
+        BinOp::BitOr | BinOp::BitXor => {
+            // The operand changes a variable bit, so the endpoints are not
+            // necessarily extrema. Bound all possible suffixes instead.
+            let variable = variable_bits(start, end);
+            let prefix = start & !variable;
+            let first = if op == BinOp::BitOr {
+                // OR cannot decrease the input and sets every bit of n.
+                (prefix | n).max(start)
+            } else {
+                (prefix ^ n) & !variable
+            };
+            let last = first | variable;
+            (first != 0 || last != max).then_some(WrappingRange { start: first, end: last })
+        }
         // A fixed stride preserves order only if no input can wrap.
         BinOp::Mul => {
             let last = end.checked_mul(n)?;
             (last <= max).then_some(WrappingRange { start: start * n, end: last })
         }
-        BinOp::Add if end <= max - n => {
-            Some(WrappingRange { start: start + n, end: end + n })
-        }
+        BinOp::Add if end <= max - n => Some(WrappingRange { start: start + n, end: end + n }),
         BinOp::Sub if constant_left && end <= n => {
             Some(WrappingRange { start: n - end, end: n - start })
         }
@@ -428,6 +666,12 @@ fn offset_range(
         }
         _ => None,
     }
+}
+
+// For a nonwrapping interval only the suffix starting at the highest
+// differing bit can vary. Equal endpoints have an empty suffix.
+fn variable_bits(start: u128, end: u128) -> u128 {
+    u128::MAX.checked_shr((start ^ end).leading_zeros()).unwrap_or(0)
 }
 
 fn index_range(
@@ -456,9 +700,7 @@ fn index_range(
             }
             Some((WrappingRange { start: 0, end: max }, false))
         }
-        BinOp::Div if n != 0 => {
-            Some((WrappingRange { start: start / n, end: end / n }, n == 1))
-        }
+        BinOp::Div if n != 0 => Some((WrappingRange { start: start / n, end: end / n }, n == 1)),
         // Never mask an invalid count. Negative signed counts read as unsigned
         // bits are at least 128, outside every supported left operand width.
         BinOp::Shr if n < u128::from(width) => {
@@ -467,7 +709,19 @@ fn index_range(
         BinOp::BitAnd if n.trailing_ones() >= u128::BITS - end.leading_zeros() => {
             Some((input, true))
         }
-        BinOp::BitAnd => Some((WrappingRange { start: 0, end: n.min(end) }, false)),
+        BinOp::BitAnd => {
+            let variable = variable_bits(start, end);
+            if variable & !n == 0 {
+                // Only fixed high bits are cleared. Every input loses the same offset.
+                let range = WrappingRange { start: start & n, end: end & n };
+                return Some((range, range.start == start));
+            }
+            // Masking variable bits can reorder the endpoints. Retain all
+            // common ones and bound the result by both the mask and the input.
+            let first = start & n & !variable;
+            let last = ((start | variable) & n).min(end);
+            Some((WrappingRange { start: first, end: last }, false))
+        }
         _ => None,
     }
 }
@@ -610,8 +864,6 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
                     self.insert_range(place, target.start_location(), range);
                 }
 
-                // FIXME: The range for the otherwise target be extend to more types.
-                // For instance, `val` is within the range [4, 1) at the otherwise target of `matches!(val, 1 | 2 | 3)`.
                 let otherwise = targets.otherwise().start_location();
                 if is_bool
                     && let [val] = targets.all_values()
@@ -624,6 +876,23 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
                         WrappingRange { start: 0, end: 0 }
                     };
                     self.insert_range(place, otherwise, range);
+                } else if let ty::Uint(uint) = ty.kind()
+                    && matches!(discr, Operand::Copy(_))
+                    && place.as_local().is_some()
+                    && otherwise.block != START_BLOCK
+                    && otherwise.block != location.block
+                    && self.has_unique_predecessor(otherwise.block)
+                {
+                    let prior = self.get_range(&place, location).unwrap_or_else(|| {
+                        let width = uint
+                            .bit_width()
+                            .unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+                        WrappingRange::full(rustc_abi::Size::from_bits(width))
+                    });
+                    let values = targets.all_values().iter().map(|val| val.get());
+                    if let Some(range) = otherwise_range(prior, values) {
+                        self.insert_range(place, otherwise, range);
+                    }
                 }
             }
             _ => {}
