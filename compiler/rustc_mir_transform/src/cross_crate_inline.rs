@@ -262,6 +262,11 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
         }
     }
 
+    // The narrow forms all require AVX2. Check after the signature filter
+    // but before scanning any array operands or inspecting the fold adapter.
+    if narrow && !tcx.sess.rust_target_features.contains(&sym::avx2) {
+        return false;
+    }
     let mut budget = limit.min(24).saturating_sub(body.basic_blocks.len());
     let mut lengths = [0; 2];
     let mut first_iter = None;
@@ -370,10 +375,9 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                         return false;
                     }
                     if narrow {
-                        if !tcx.sess.rust_target_features.contains(&sym::avx2)
-                            || !captures
-                                .iter()
-                                .any(|ty| simple_lane_mapper(tcx, ty, divisors, guarded_avx2))
+                        if !captures
+                            .iter()
+                            .any(|ty| simple_lane_mapper(tcx, ty, divisors, guarded_avx2))
                         {
                             return false;
                         }
