@@ -1861,11 +1861,13 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             (BinOp::Eq, a, b) if a == b => self.insert_bool(true),
             (BinOp::Ne, Left(a), Left(b)) => self.insert_bool(a != b),
             (BinOp::Ne, a, b) if a == b => self.insert_bool(false),
-            // Strict order excludes equality even if neither value is a constant.
+            // Strict order or a conflicting bit excludes equality, even if
+            // neither operand is constant.
             (BinOp::Eq | BinOp::Ne, Right(x), Right(y))
                 if matches!(lhs_ty.kind(), ty::Uint(_))
                     && (self.unsigned_ordered(x, y, true, layout.size)
-                        || self.unsigned_ordered(y, x, true, layout.size)) =>
+                        || self.unsigned_ordered(y, x, true, layout.size)
+                        || self.conflicting_bits(x, y, layout.size)) =>
             {
                 self.insert_bool(op == BinOp::Ne)
             }
@@ -1947,6 +1949,24 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             }
             _ => None,
         }
+    }
+
+    // Even overlapping numeric ranges may require opposite values for
+    // the same bit, e.g. (x & 0xa0) and (y | 0x10).
+    fn conflicting_bits(&self, x: VnIndex, y: VnIndex, size: Size) -> bool {
+        let (masked, forced) = match (self.get(x), self.get(y)) {
+            (
+                Value::BinaryOp(BinOp::BitAnd | BinOp::Shl, ..),
+                Value::BinaryOp(BinOp::BitOr, ..),
+            ) => (x, y),
+            (
+                Value::BinaryOp(BinOp::BitOr, ..),
+                Value::BinaryOp(BinOp::BitAnd | BinOp::Shl, ..),
+            ) => (y, x),
+            _ => return false,
+        };
+        self.or_lower_bound(forced)
+            .is_some_and(|required| self.excludes_unsigned_value(masked, size, required))
     }
 
     fn unsigned_ordered(&self, lo: VnIndex, hi: VnIndex, strict: bool, size: Size) -> bool {
