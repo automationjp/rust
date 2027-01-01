@@ -351,18 +351,47 @@ fn simple_lane_mapper(tcx: TyCtxt<'_>, capture: ty::Ty<'_>) -> bool {
 // recursively requesting optimized MIR. Keep arithmetic in arguments eligible.
 fn forwards_to_noinline(tcx: TyCtxt<'_>, capture: ty::Ty<'_>) -> bool {
     let ty::Closure(mapper, _) = capture.kind() else { return false };
-    let Some(body) = mapper.as_local().and_then(|id| tcx.hir_maybe_body_owned_by(id)) else {
-        return false;
-    };
+    let Some(mapper) = mapper.as_local() else { return false };
+    let Some(body) = tcx.hir_maybe_body_owned_by(mapper) else { return false };
     let expr = match body.value.kind {
         hir::ExprKind::Block(block, _) if block.stmts.is_empty() => block.expr.unwrap_or(body.value),
         _ => body.value,
     };
-    let hir::ExprKind::Call(callee, args) = expr.kind else { return false };
-    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = callee.kind else { return false };
-    let hir::def::Res::Def(DefKind::Fn, did) = path.res else { return false };
-    args.iter().all(|arg| matches!(arg.kind, hir::ExprKind::Path(_)))
-        && matches!(tcx.codegen_fn_attrs(did).inline, InlineAttr::Never)
+    let paths = |args: &[hir::Expr<'_>]| {
+        args.iter().all(|arg| matches!(arg.kind, hir::ExprKind::Path(_)))
+    };
+    let (types, did, args) = match expr.kind {
+        hir::ExprKind::Call(callee, args) if paths(args) => {
+            let hir::ExprKind::Path(path) = callee.kind else { return false };
+            if let hir::QPath::Resolved(_, path) = path
+                && let hir::def::Res::Def(DefKind::Fn, did) = path.res
+            {
+                return matches!(tcx.codegen_fn_attrs(did).inline, InlineAttr::Never);
+            }
+            let types = tcx.typeck(mapper);
+            let hir::def::Res::Def(DefKind::AssocFn, did) = types.qpath_res(&path, callee.hir_id)
+            else {
+                return false;
+            };
+            (types, did, args)
+        }
+        hir::ExprKind::MethodCall(_, receiver, args, _)
+            if matches!(receiver.kind, hir::ExprKind::Path(_)) && paths(args) =>
+        {
+            // Keeping the body visible can remove repeated borrows at the call site.
+            let types = tcx.typeck(mapper);
+            if !types.expr_adjustments(receiver).is_empty()
+                || types.expr_ty_opt(receiver).is_none_or(|ty| ty.is_ref())
+            {
+                return false;
+            }
+            let Some(did) = types.type_dependent_def_id(expr.hir_id) else { return false };
+            (types, did, args)
+        }
+        _ => return false,
+    };
+    matches!(tcx.codegen_fn_attrs(did).inline, InlineAttr::Never)
+        && args.iter().all(|arg| types.expr_ty_adjusted_opt(arg).is_some_and(|ty| !ty.is_ref()))
 }
 
 // Only expose a three-block checked unsigned conversion. The sole call must be

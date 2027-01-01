@@ -24,3 +24,7 @@ pub fn lanes(x: u32) -> (u32, u32, u32, u32) {
         weights::forwarded_lanes(x),
     )
 }
+
+pub fn methods(x: u32) -> (Option<u8>, Option<u8>, Option<u8>, Option<u8>) {
+    (weights::associated(x), weights::method(x), weights::computed(x), weights::borrowed(x))
+}

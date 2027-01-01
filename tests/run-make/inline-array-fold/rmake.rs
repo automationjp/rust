@@ -39,6 +39,11 @@ fn main() {
         assert_eq!(local("weighted"), expected, "{items}");
         assert_eq!(local("product"), expected, "{items}");
         assert_eq!(local("prepared"), expected, "{items}");
+        assert_eq!(local("computed"), expected, "{items}");
+        assert_eq!(local("borrowed"), expected, "{items}");
+        for name in ["associated", "method"] {
+            assert!(!local(name), "{name}\n{items}");
+        }
         assert_eq!(local("lanes"), lanes, "{items}");
         for name in ["variable_divisor", "long_lanes", "forwarded_lanes"] {
             assert!(!local(name), "{name}\n{items}");
