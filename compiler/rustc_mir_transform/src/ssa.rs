@@ -102,7 +102,12 @@ impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
         // have already been marked as non-SSA.
         debug!(?visitor.borrowed_locals);
         for local in visitor.borrowed_locals.iter() {
-            if !body.local_decls[local].ty.is_freeze(tcx, typing_env) {
+            // Raw and mutable borrows, for example, already rule out SSA.
+            // Keep the address-observed bit for copy classes, but avoid a
+            // type query that could only set the same state again.
+            if !matches!(visitor.assignments[local], Set1::Many)
+                && !body.local_decls[local].ty.is_freeze(tcx, typing_env)
+            {
                 visitor.assignments[local] = Set1::Many;
             }
         }
