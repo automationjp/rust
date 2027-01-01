@@ -57,6 +57,16 @@ impl SsaUses {
     pub(super) fn num_direct_uses(&self, local: Local) -> u32 {
         self.direct_uses[local]
     }
+
+    #[inline]
+    pub(super) fn assignment_dominates(
+        &self,
+        dominators: &Dominators<BasicBlock>,
+        local: Local,
+        location: Location,
+    ) -> bool {
+        matches!(self.assignments[local], Set1::One(def) if def.dominates(location, dominators))
+    }
 }
 
 impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
