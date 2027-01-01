@@ -259,7 +259,10 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             return (range.start <= range.end && range.end <= max).then_some((input, range, false));
         }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };
-        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl) {
+        if matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::BitOr | BinOp::BitXor
+        ) {
             if self.ranges.is_empty() {
                 return None;
             }
@@ -401,6 +404,14 @@ fn offset_range(
         return None;
     }
     match op {
+        // Changing only the common high bits translates the entire interval.
+        // Checking the endpoints alone would miss a carry through a variable bit.
+        BinOp::BitOr | BinOp::BitXor
+            if n.trailing_zeros() >= u128::BITS - (start ^ end).leading_zeros() =>
+        {
+            let tag = |v| if op == BinOp::BitOr { v | n } else { v ^ n };
+            Some(WrappingRange { start: tag(start), end: tag(end) })
+        }
         // A fixed stride preserves order only if no input can wrap.
         BinOp::Mul => {
             let last = end.checked_mul(n)?;
