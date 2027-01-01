@@ -1536,7 +1536,20 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 return Some(lhs);
             }
             for (nested, other) in [(lhs, rhs), (rhs, lhs)] {
-                let Value::BinaryOp(inner, x, y) = self.get(nested) else { continue };
+                let (inner, x, y) = match self.get(nested) {
+                    // x & !x clears every bit, while x | !x and x ^ !x set every bit.
+                    Value::UnaryOp(UnOp::Not, arg) if arg == other => {
+                        let set = op != BinOp::BitAnd;
+                        if lhs_ty.is_bool() {
+                            return Some(self.insert_bool(set));
+                        }
+                        let size = self.ecx.layout_of(lhs_ty).ok()?.size;
+                        let bits = if set { size.unsigned_int_max() } else { 0 };
+                        return Some(self.insert_scalar(lhs_ty, Scalar::from_uint(bits, size)));
+                    }
+                    Value::BinaryOp(inner, x, y) => (inner, x, y),
+                    _ => continue,
+                };
                 if other != x && other != y {
                     continue;
                 }
