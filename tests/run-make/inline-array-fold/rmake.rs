@@ -45,6 +45,10 @@ fn main() {
             assert!(!local(name), "{name}\n{items}");
         }
         assert_eq!(local("lanes"), lanes, "{items}");
+        assert_eq!(local("decimal"), lanes, "{items}");
+        assert_eq!(local("reversed"), lanes, "{items}");
+        assert!(!local("from_input"), "{items}");
+        assert!(!local("zero_lane"), "{items}");
         for name in ["variable_divisor", "long_lanes", "forwarded_lanes"] {
             assert!(!local(name), "{name}\n{items}");
         }

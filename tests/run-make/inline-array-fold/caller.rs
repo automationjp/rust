@@ -28,3 +28,7 @@ pub fn lanes(x: u32) -> (u32, u32, u32, u32) {
 pub fn methods(x: u32) -> (Option<u8>, Option<u8>, Option<u8>, Option<u8>) {
     (weights::associated(x), weights::method(x), weights::computed(x), weights::borrowed(x))
 }
+
+pub fn divisors(x: u32) -> (u32, u32, u32, u32) {
+    (weights::decimal(x), weights::from_input(x), weights::zero_lane(x), weights::reversed(x))
+}

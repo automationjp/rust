@@ -218,6 +218,8 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
 
     let mut budget = limit.min(24).saturating_sub(body.basic_blocks.len());
     let mut lengths = [0; 2];
+    let mut first_iter = None;
+    let mut nonzero = [false; 2];
     let mut second = None;
     let mut arrays = 0;
     let mut zip = None;
@@ -238,11 +240,32 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     {
                         return false;
                     }
+                    if straight {
+                        nonzero[arrays] =
+                            items.iter().all(|op| unsigned_bits(op).is_some_and(|x| x > 0));
+                        if arrays == 0 {
+                            first_iter = Some(*dest);
+                        }
+                    }
                     lengths[arrays] = items.len();
                     arrays += 1;
                     if arrays == 2 {
                         second = Some(*dest);
                     }
+                }
+                // Follow the first array through IntoIter's transmute and wrappers.
+                StatementKind::Assign((dest, rhs)) if straight && arrays == 1 && nonzero[0] => {
+                    let source = match rhs {
+                        Rvalue::Cast(CastKind::Transmute, op, _) => op.place(),
+                        Rvalue::Aggregate(AggregateKind::Adt(..), fields) => {
+                            fields.iter().next_back().and_then(|op| op.place())
+                        }
+                        _ => None,
+                    };
+                    first_iter = (source.is_some() && source == first_iter).then_some(*dest);
+                }
+                StatementKind::Assign(..) if straight && arrays == 2 && zip.is_none() => {
+                    nonzero = [false; 2];
                 }
                 StatementKind::Assign(..) => {}
                 _ => return false,
@@ -299,7 +322,7 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     if straight {
                         let avx2 = rustc_span::Symbol::intern("avx2");
                         if !tcx.sess.rust_target_features.contains(&avx2)
-                            || !captures.iter().any(|ty| simple_lane_mapper(tcx, ty))
+                            || !captures.iter().any(|ty| simple_lane_mapper(tcx, ty, nonzero))
                         {
                             return false;
                         }
@@ -308,12 +331,16 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     }
                     folded = true;
                 } else {
+                    let [left, right] = &args[..] else { return false };
                     if arrays != 2
                         || lengths[0] != lengths[1]
-                        || args.get(1).and_then(|a| a.node.place()) != second
+                        || right.node.place() != second
                         || !tcx.is_diagnostic_item(rustc_span::Symbol::intern("iter_zip"), did)
                     {
                         return false;
+                    }
+                    if straight {
+                        nonzero[0] &= first_iter.is_some() && left.node.place() == first_iter;
                     }
                     zip = Some((did.krate, *destination, *target));
                 }
@@ -325,25 +352,54 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
 }
 
 // Avoid duplicating calls or expensive loop bodies hidden inside the mapper.
-fn simple_lane_mapper(tcx: TyCtxt<'_>, capture: ty::Ty<'_>) -> bool {
-    fn simple(expr: &hir::Expr<'_>, depth: u8) -> bool {
+fn simple_lane_mapper(tcx: TyCtxt<'_>, capture: ty::Ty<'_>, nonzero: [bool; 2]) -> bool {
+    fn simple(expr: &hir::Expr<'_>, depth: u8, lanes: &[Option<hir::HirId>; 2]) -> bool {
         use hir::BinOpKind::*;
         match expr.kind {
             hir::ExprKind::Path(_) | hir::ExprKind::Lit(_) => true,
             hir::ExprKind::Binary(op, lhs, rhs) if depth > 0 => {
-                matches!(op.node, Add | Sub | Mul | BitXor | BitAnd | BitOr | Shl | Shr)
-                    && simple(lhs, depth - 1)
-                    && simple(rhs, depth - 1)
+                let cheap = match op.node {
+                    Add | Sub | Mul | BitXor | BitAnd | BitOr | Shl | Shr => true,
+                    Div | Rem => match rhs.kind {
+                        hir::ExprKind::Lit(lit) => {
+                            matches!(
+                                lit.node,
+                                rustc_ast::LitKind::Int(n, _)
+                                    if (1..=u128::from(u32::MAX)).contains(&n.get())
+                            )
+                        }
+                        hir::ExprKind::Path(hir::QPath::Resolved(_, path)) => {
+                            matches!(
+                                path.res,
+                                hir::def::Res::Local(id) if lanes.contains(&Some(id))
+                            )
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                cheap && simple(lhs, depth - 1, lanes) && simple(rhs, depth - 1, lanes)
             }
             _ => false,
         }
     }
 
     let ty::Closure(mapper, _) = capture.kind() else { return false };
-    mapper
-        .as_local()
-        .and_then(|id| tcx.hir_maybe_body_owned_by(id))
-        .is_some_and(|body| simple(body.value, 3))
+    let Some(body) = mapper.as_local().and_then(|id| tcx.hir_maybe_body_owned_by(id)) else {
+        return false;
+    };
+    let mut lanes = [None; 2];
+    if let [param] = body.params
+        && let hir::PatKind::Tuple(fields, _) = param.pat.kind
+        && fields.len() == 2
+    {
+        for (i, field) in fields.iter().enumerate() {
+            if nonzero[i] && let hir::PatKind::Binding(_, id, _, None) = field.kind {
+                lanes[i] = Some(id);
+            }
+        }
+    }
+    simple(body.value, 3, &lanes)
 }
 
 // Unrolling a mapper that only forwards its inputs to a noinline function

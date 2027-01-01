@@ -207,3 +207,35 @@ pub fn borrowed(x: u32) -> Option<u8> {
         .sum();
     Some((sum % 17) as u8)
 }
+
+pub fn decimal(x: u32) -> u32 {
+    [1u32, 10, 100, 1000]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(d, w)| (x / d % 10) * w)
+        .sum()
+}
+
+pub fn from_input(x: u32) -> u32 {
+    [1u32, 10, 100, 1000]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(n, w)| (n / x % 10) * w)
+        .sum()
+}
+
+pub fn zero_lane(x: u32) -> u32 {
+    [0u32, 10, 100, 1000]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(d, w)| (x / d % 10) * w)
+        .sum()
+}
+
+pub fn reversed(x: u32) -> u32 {
+    [7u32, 5, 3, 1]
+        .into_iter()
+        .zip([1, 10, 100, 1000])
+        .map(|(w, d)| (x / d % 10) * w)
+        .sum()
+}
