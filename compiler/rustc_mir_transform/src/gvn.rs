@@ -1494,6 +1494,31 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             }
         }
 
+        // The remaining rules for these operations require at least one
+        // constant, except for subtraction and XOR of identical operands.
+        // Some(None) is a cached failure. None is still unevaluated.
+        if lhs != rhs
+            && matches!(
+                op,
+                BinOp::Add
+                    | BinOp::AddUnchecked
+                    | BinOp::Sub
+                    | BinOp::SubUnchecked
+                    | BinOp::Mul
+                    | BinOp::MulUnchecked
+                    | BinOp::Shl
+                    | BinOp::Shr
+                    | BinOp::Offset
+                    | BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+            )
+            && matches!(self.evaluated[lhs], Some(None))
+            && matches!(self.evaluated[rhs], Some(None))
+        {
+            return None;
+        }
+
         let layout = self.ecx.layout_of(lhs_ty).ok()?;
 
         let mut as_bits = |value: VnIndex| {
