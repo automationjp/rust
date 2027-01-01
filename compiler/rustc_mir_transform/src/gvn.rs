@@ -1051,6 +1051,16 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         }
     }
 
+    // Constants already carry a box, including when simplify_operand
+    // just propagated a constant into an assignment's RHS.
+    fn set_constant(operand: &mut Operand<'tcx>, value: ConstOperand<'tcx>) {
+        if let Operand::Constant(existing) = operand {
+            **existing = value;
+        } else {
+            *operand = Operand::Constant(Box::new(value));
+        }
+    }
+
     #[instrument(level = "trace", skip(self), ret)]
     fn simplify_operand(
         &mut self,
@@ -1065,7 +1075,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             }
         };
         if let Some(const_) = self.try_as_constant(value) {
-            *operand = Operand::Constant(Box::new(const_));
+            Self::set_constant(operand, const_);
         } else if let Value::RuntimeChecks(c) = self.get(value) {
             *operand = Operand::RuntimeChecks(c);
         }
@@ -2439,7 +2449,12 @@ impl<'tcx> MutVisitor<'tcx> for VnState<'_, '_, 'tcx> {
         if let Some(value) = value {
             // FIXME: Is it correct to make these retagging assignments?
             if let Some(const_) = self.try_as_constant(value) {
-                *rvalue = Rvalue::Use(Operand::Constant(Box::new(const_)), WithRetag::Yes);
+                if let Rvalue::Use(operand, retag) = rvalue {
+                    Self::set_constant(operand, const_);
+                    *retag = WithRetag::Yes;
+                } else {
+                    *rvalue = Rvalue::Use(Operand::Constant(Box::new(const_)), WithRetag::Yes);
+                }
             } else if let Some(place) = self.try_as_place(value, location, false)
                 && !matches!(rvalue, Rvalue::Use(Operand::Move(p) | Operand::Copy(p), _) if p == &place)
             {
