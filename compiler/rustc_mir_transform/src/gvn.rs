@@ -391,9 +391,10 @@ struct VnState<'body, 'a, 'tcx> {
     is_coroutine: bool,
     /// Value stored in each local.
     locals: IndexVec<Local, Option<VnIndex>>,
-    /// Locals that are assigned that value.
-    // This vector does not hold all the values of `VnIndex` that we create.
-    rev_locals: IndexVec<VnIndex, SmallVec<[Local; 1]>>,
+    /// First and last SSA locals assigned each value, in visitation order.
+    rev_locals: IndexVec<VnIndex, Option<(Local, Local)>>,
+    /// An SSA local belongs to at most one list, so its index can carry the link.
+    next_local: IndexVec<Local, Option<Local>>,
     values: ValueSet<'a, 'tcx>,
     /// Values evaluated as constants if possible.
     /// - `None` are values not computed yet;
@@ -430,6 +431,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             is_coroutine: body.coroutine.is_some(),
             locals: IndexVec::from_elem(None, local_decls),
             rev_locals: IndexVec::with_capacity(num_values),
+            next_local: IndexVec::from_elem(None, local_decls),
             values: ValueSet::new(num_values),
             evaluated: IndexVec::with_capacity(num_values),
             ssa,
@@ -451,7 +453,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         let index = self.values.insert_unique(ty, value);
         let _index = self.evaluated.push(None);
         debug_assert_eq!(index, _index);
-        let _index = self.rev_locals.push(SmallVec::new());
+        let _index = self.rev_locals.push(None);
         debug_assert_eq!(index, _index);
         index
     }
@@ -463,7 +465,7 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             // Grow `evaluated` and `rev_locals` here to amortize the allocations.
             let _index = self.evaluated.push(None);
             debug_assert_eq!(index, _index);
-            let _index = self.rev_locals.push(SmallVec::new());
+            let _index = self.rev_locals.push(None);
             debug_assert_eq!(index, _index);
         }
         index
@@ -552,8 +554,15 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     #[instrument(level = "trace", skip(self))]
     fn assign(&mut self, local: Local, value: VnIndex) {
         debug_assert!(self.ssa.is_ssa(local));
+        debug_assert!(self.locals[local].is_none());
         self.locals[local] = Some(value);
-        self.rev_locals[value].push(local);
+        match &mut self.rev_locals[value] {
+            Some((_, last)) => {
+                self.next_local[*last] = Some(local);
+                *last = local;
+            }
+            slot @ None => *slot = Some((local, local)),
+        }
     }
 
     fn insert_bool(&mut self, flag: bool) -> VnIndex {
@@ -2414,11 +2423,13 @@ impl<'tcx> VnState<'_, '_, 'tcx> {
     /// If there is a local which is assigned `index`, and its assignment strictly dominates `loc`,
     /// return it. If you used this local, add it to `reused_locals` to remove storage statements.
     fn try_as_local(&mut self, index: VnIndex, loc: Location) -> Option<Local> {
-        let other = self.rev_locals.get(index)?;
-        other
-            .iter()
-            .find(|&&other| self.ssa.assignment_dominates(&self.dominators, other, loc))
-            .copied()
+        let (mut local, _) = self.rev_locals[index]?;
+        loop {
+            if self.ssa.assignment_dominates(self.dominators, local, loc) {
+                return Some(local);
+            }
+            local = self.next_local[local]?;
+        }
     }
 }
 
