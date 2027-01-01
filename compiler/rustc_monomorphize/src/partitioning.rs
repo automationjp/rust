@@ -571,7 +571,11 @@ fn internalize_symbols<'tcx>(
         let home_cgu = MonoItemPlacement::SingleCgu(cgu.name());
 
         for (item, data) in cgu.items_mut() {
-            if !internalization_candidates.contains(item) {
+            // Only hidden roots were added as candidates. Skip the set lookup for
+            // exports and inlined copies even when the unit also owns private roots.
+            if data.visibility != Visibility::Hidden
+                || !internalization_candidates.contains(item)
+            {
                 // This item is no candidate for internalizing, so skip it.
                 continue;
             }
