@@ -1835,8 +1835,17 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     }
 
     fn constant_bits(&self, index: VnIndex) -> Option<u128> {
-        let Value::Constant { value, .. } = self.get(index) else { return None };
-        let scalar = value.try_to_scalar_int()?;
+        let scalar = if let Value::Constant { value, .. } = self.get(index) {
+            value.try_to_scalar_int()?
+        } else {
+            // A folded integer expression can have a cached value while its
+            // value number still describes the operation. Do not evaluate here.
+            let operand = self.evaluated[index]??;
+            if !operand.layout.ty.is_integral() {
+                return None;
+            }
+            self.ecx.read_scalar(operand).discard_err()?.try_to_scalar_int().ok()?
+        };
         Some(scalar.to_bits(scalar.size()))
     }
 

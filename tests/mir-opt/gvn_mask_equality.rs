@@ -61,3 +61,21 @@ pub fn numeric_limit(x: u16) -> bool {
 pub fn signed(x: i8) -> bool {
     (x & 0x60) == 1
 }
+
+// CHECK-LABEL: fn folded_and(
+// CHECK: _0 = const false;
+pub fn folded_and(x: u64) -> bool {
+    x & (0x03 << 32) == (1 << 34)
+}
+
+// CHECK-LABEL: fn folded_possible(
+// CHECK: _0 = Eq(
+pub fn folded_possible(x: u128) -> bool {
+    x | (1 << 127) == (1 << 127)
+}
+
+// CHECK-LABEL: fn runtime_shift(
+// CHECK: _0 = Eq(
+pub fn runtime_shift(x: u32, n: u32) -> bool {
+    x | (1 << n) == 16
+}
