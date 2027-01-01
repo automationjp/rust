@@ -61,7 +61,7 @@ impl SsaUses {
     }
 }
 
-/// GVN only needs definitions, without counting uses or grouping copies.
+/// SSA definitions without direct use counts or copy classes.
 pub(super) struct SsaDefinitions {
     assignments: IndexVec<Local, Set1<DefLocation>>,
 }

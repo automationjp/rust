@@ -5,7 +5,7 @@ use rustc_middle::ty::{self, TyCtxt};
 use tracing::trace;
 
 use crate::PassPolicy;
-use crate::ssa::SsaUses;
+use crate::ssa::SsaDefinitions;
 
 /// Pass to convert `if` conditions on integrals into switches on the integral.
 /// For an example, it turns something like
@@ -74,7 +74,7 @@ struct OptimizationFinder<'a, 'tcx> {
 
 impl<'tcx> OptimizationFinder<'_, 'tcx> {
     fn find_optimizations(&self, tcx: TyCtxt<'tcx>) -> Vec<OptimizationInfo<'tcx>> {
-        // Only SSA status is needed, so skip copy classes and assignment order.
+        // Only SSA status is needed, so skip use counts and copy classes.
         // Build this information at most once, after the local checks succeed.
         let mut ssa = None;
         self.body
@@ -121,7 +121,7 @@ impl<'tcx> OptimizationFinder<'_, 'tcx> {
                     }
 
                     let ssa = ssa.get_or_insert_with(|| {
-                        SsaUses::new(tcx, self.body, self.body.typing_env(tcx))
+                        SsaDefinitions::new(tcx, self.body, self.body.typing_env(tcx))
                     });
                     if !ssa.is_ssa(place_switched_on.local) || !ssa.is_ssa(to_switch_on.local) {
                         return None;
