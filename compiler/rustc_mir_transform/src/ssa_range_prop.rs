@@ -72,6 +72,8 @@ struct RangeSet<'tcx, 'body, 'a> {
     dominators: &'a Dominators<BasicBlock>,
     /// Known ranges at each locations.
     ranges: FxHashMap<Place<'tcx>, Vec<(Location, WrappingRange)>>,
+    /// Only singleton ranges can replace individual operands with constants.
+    has_singleton: bool,
     predecessors: &'a Predecessors,
 }
 
@@ -91,6 +93,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             local_decls,
             dominators,
             ranges: FxHashMap::default(),
+            has_singleton: false,
             predecessors,
         }
     }
@@ -102,6 +105,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
     /// Create a new known range at the location.
     fn insert_range(&mut self, place: Place<'tcx>, location: Location, range: WrappingRange) {
         assert!(self.is_ssa(place));
+        self.has_singleton |= range.start == range.end;
         self.ranges.entry(place).or_default().push((location, range));
     }
 
@@ -496,6 +500,8 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
                 *rhs = Rvalue::Use(Operand::Constant(Box::new(constant)), WithRetag::Yes);
                 return;
             }
+        }
+        if self.has_singleton {
             self.super_statement(statement, location);
         }
         match &statement.kind {
@@ -512,7 +518,7 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
     }
 
     fn visit_terminator(&mut self, terminator: &mut Terminator<'tcx>, location: Location) {
-        if !self.ranges.is_empty() {
+        if self.has_singleton {
             self.super_terminator(terminator, location);
         }
         match &terminator.kind {

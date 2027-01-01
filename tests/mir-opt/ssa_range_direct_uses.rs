@@ -84,3 +84,21 @@ pub fn reassigned(mut x: u8, y: u8) -> u8 {
         _ => 9,
     }
 }
+
+// A non-singleton range can settle a comparison. The switch then supplies
+// the first singleton, which must still replace the operand in its arm.
+// CHECK-LABEL: fn narrowed_then_constant(
+// CHECK: = BitAnd(
+// CHECK: = const true;
+// CHECK: switchInt(copy _1) -> [3: [[THREE:bb[0-9]+]], 4:
+// CHECK: [[THREE]]: {
+// CHECK: = const 3_u8;
+pub fn narrowed_then_constant(x: u8) -> (bool, u8) {
+    let in_bounds = (x & 7) < 8;
+    let value = match x {
+        3 => x,
+        4 => 11,
+        _ => 9,
+    };
+    (in_bounds, value)
+}
