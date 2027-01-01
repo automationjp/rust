@@ -430,6 +430,12 @@ fn offset_range(
     }
 }
 
+// For a nonwrapping interval only the suffix starting at the highest
+// differing bit can vary. Equal endpoints have an empty suffix.
+fn variable_bits(start: u128, end: u128) -> u128 {
+    u128::MAX.checked_shr((start ^ end).leading_zeros()).unwrap_or(0)
+}
+
 fn index_range(
     op: BinOp,
     n: u128,
@@ -467,7 +473,19 @@ fn index_range(
         BinOp::BitAnd if n.trailing_ones() >= u128::BITS - end.leading_zeros() => {
             Some((input, true))
         }
-        BinOp::BitAnd => Some((WrappingRange { start: 0, end: n.min(end) }, false)),
+        BinOp::BitAnd => {
+            let variable = variable_bits(start, end);
+            if variable & !n == 0 {
+                // Only fixed high bits are cleared. Every input loses the same offset.
+                let range = WrappingRange { start: start & n, end: end & n };
+                return Some((range, range.start == start));
+            }
+            // Masking variable bits can reorder the endpoints. Retain all
+            // common ones and bound the result by both the mask and the input.
+            let first = start & n & !variable;
+            let last = ((start | variable) & n).min(end);
+            Some((WrappingRange { start: first, end: last }, false))
+        }
         _ => None,
     }
 }
