@@ -1621,6 +1621,14 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
 
         let result = match (op, a, b) {
             // Neutral elements.
+            (BinOp::Eq, Right(p), Left(1))
+            | (BinOp::Eq, Left(1), Right(p))
+            | (BinOp::Ne, Right(p), Left(0))
+            | (BinOp::Ne, Left(0), Right(p))
+                if lhs_ty.is_bool() =>
+            {
+                p
+            }
             (
                 BinOp::Add
                 | BinOp::AddWithOverflow
