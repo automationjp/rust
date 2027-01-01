@@ -269,6 +269,21 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             let (operand, constant, constant_left) = match args.as_ref() {
                 (x, Operand::Constant(c)) => (x, c.const_, false),
                 (Operand::Constant(c), x) => (x, c.const_, true),
+                (x, y) if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) => {
+                    let (left, right) = (x.place()?, y.place()?);
+                    let ty = self.local_decls[left.as_local()?].ty;
+                    let ty::Uint(uint) = ty.kind() else { return None };
+                    if ty != self.local_decls[right.as_local()?].ty {
+                        return None;
+                    }
+                    let a = self.get_range(&left, location)?;
+                    let b = self.get_range(&right, location)?;
+                    let width = uint
+                        .bit_width()
+                        .unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+                    let max = rustc_abi::Size::from_bits(width).unsigned_int_max();
+                    return Some((left, pair_range(*op, a, b, max)?, false));
+                }
                 _ => return None,
             };
             // Only SSA places are in the range map. A temporary such as
@@ -420,6 +435,22 @@ fn narrow_range(prior: Option<WrappingRange>, next: WrappingRange) -> Option<Wra
     let start = old.start.max(next.start);
     let end = old.end.min(next.end);
     (start <= end).then_some(WrappingRange { start, end })
+}
+
+// Two independently bounded indices, such as a row offset and a column.
+// Keep the operation and its moves. Reject any possible wrap, including
+// arithmetic overflowing u128 while computing the bound itself.
+fn pair_range(op: BinOp, a: WrappingRange, b: WrappingRange, max: u128) -> Option<WrappingRange> {
+    if a.start > a.end || b.start > b.end {
+        return None;
+    }
+    let (start, end) = match op {
+        BinOp::Add => (a.start.checked_add(b.start)?, a.end.checked_add(b.end)?),
+        BinOp::Sub => (a.start.checked_sub(b.end)?, a.end.checked_sub(b.start)?),
+        BinOp::Mul => (a.start.checked_mul(b.start)?, a.end.checked_mul(b.end)?),
+        _ => return None,
+    };
+    (end <= max).then_some(WrappingRange { start, end })
 }
 
 // Reject the entire interval if any result would wrap at the target width.
