@@ -166,7 +166,8 @@ fn compute_replacement<'tcx>(
     // reborrowed references.
     let mut storage_to_remove = DenseBitSet::new_empty(body.local_decls.len());
 
-    let fully_replaceable_locals = fully_replaceable_locals(&ssa);
+    // Only mutable pointers need a whole-body check of their copy classes.
+    let mut replaceable = None;
 
     // Returns true iff we can use `place` as a pointee.
     //
@@ -237,7 +238,9 @@ fn compute_replacement<'tcx>(
         let needs_unique = ty.is_mutable_ptr();
 
         // If this a mutable reference that we cannot fully replace, mark it as unknown.
-        if needs_unique && !fully_replaceable_locals.contains(local) {
+        if needs_unique
+            && !replaceable.get_or_insert_with(|| fully_replaceable_locals(&ssa)).contains(local)
+        {
             debug!("not fully replaceable");
             continue;
         }
