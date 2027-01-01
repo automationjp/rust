@@ -10,6 +10,15 @@ const RESUME_PENALTY: usize = 45;
 const LARGE_SWITCH_PENALTY: usize = 20;
 const CONST_SWITCH_BONUS: usize = 10;
 
+// Defer the extra pass over all terminators until the bonus can change
+// the decision. Subtract only after the threshold check to avoid overflow.
+fn within_threshold(cost: usize, threshold: usize, single_call: impl FnOnce() -> bool) -> bool {
+    cost <= threshold || (cost - threshold <= CALL_PENALTY && single_call())
+}
+
+#[cfg(test)]
+mod tests;
+
 /// Verify that the callee body is compatible with the caller.
 #[derive(Clone)]
 pub(super) struct CostChecker<'b, 'tcx> {
@@ -17,6 +26,7 @@ pub(super) struct CostChecker<'b, 'tcx> {
     typing_env: ty::TypingEnv<'tcx>,
     penalty: usize,
     bonus: usize,
+    discount_ub_checks: bool,
     drop_cleanup: Option<BasicBlock>,
     callee_body: &'b Body<'tcx>,
     instance: Option<ty::Instance<'tcx>>,
@@ -36,23 +46,24 @@ impl<'b, 'tcx> CostChecker<'b, 'tcx> {
             instance,
             penalty: 0,
             bonus: 0,
+            discount_ub_checks: !tcx
+                .sess
+                .opts
+                .unstable_opts
+                .inline_mir_preserve_debug
+                .unwrap_or(tcx.sess.ub_checks()),
             drop_cleanup: None,
         }
     }
 
-    /// Add function-level costs not well-represented by the block-level costs.
-    ///
-    /// Needed because the `CostChecker` is used sometimes for just blocks,
-    /// and even the full `Inline` doesn't call `visit_body`, so there's nowhere
-    /// to put this logic in the visitor.
-    pub(super) fn add_function_level_costs(&mut self) {
-        // The second call rules out the single-call bonus, regardless of the
-        // remaining blocks.
-        let mut calls =
-            self.callee_body.basic_blocks.iter().filter(|bbd| is_call_like(&bbd.terminator));
-        if calls.next().is_some() && calls.next().is_none() {
-            self.bonus += CALL_PENALTY;
-        }
+    /// Only the inliner applies the single-call bonus. Check the whole
+    /// callee, including any cleanup blocks omitted by the inline traversal.
+    pub(super) fn fits_inline_threshold(&self, threshold: usize) -> bool {
+        within_threshold(self.cost(), threshold, || {
+            let mut calls =
+                self.callee_body.basic_blocks.iter().filter(|bbd| is_call_like(&bbd.terminator));
+            calls.next().is_some() && calls.next().is_none()
+        })
     }
 
     // Reuse the instantiated drop decision for CFG traversal. A cleanup
@@ -82,22 +93,10 @@ impl<'b, 'tcx> CostChecker<'b, 'tcx> {
 
 impl<'tcx> Visitor<'tcx> for CostChecker<'_, 'tcx> {
     fn visit_operand(&mut self, operand: &Operand<'tcx>, _: Location) {
-        match operand {
-            Operand::RuntimeChecks(RuntimeChecks::UbChecks) => {
-                if !self
-                    .tcx
-                    .sess
-                    .opts
-                    .unstable_opts
-                    .inline_mir_preserve_debug
-                    .unwrap_or(self.tcx.sess.ub_checks())
-                {
-                    // If this is in optimized MIR it's because it's used later, so if we don't need UB
-                    // checks this session, give a bonus here to offset the cost of the call later.
-                    self.bonus += CALL_PENALTY;
-                }
-            }
-            _ => {}
+        // Only scan operands when UB checks can be discounted. The bonus
+        // offsets the cost of the call that uses the runtime check later.
+        if matches!(operand, Operand::RuntimeChecks(RuntimeChecks::UbChecks)) {
+            self.bonus += CALL_PENALTY;
         }
     }
 
@@ -109,16 +108,23 @@ impl<'tcx> Visitor<'tcx> for CostChecker<'_, 'tcx> {
                     NonDivergingIntrinsic::Assume(..) => INSTR_COST,
                     NonDivergingIntrinsic::CopyNonOverlapping(..) => CALL_PENALTY,
                 };
+                if self.discount_ub_checks {
+                    self.super_statement(statement, loc);
+                }
             }
             StatementKind::Assign((_, Rvalue::Use(Operand::Constant(ref constant), _)))
                 if matches!(constant.const_, Const::Val(ConstValue::ZeroSized, _)) =>
             {
                 // Assigning a ZST constant emits no code.
             }
-            StatementKind::Assign(..) => self.penalty += INSTR_COST,
+            StatementKind::Assign((_, ref rvalue)) => {
+                self.penalty += INSTR_COST;
+                if self.discount_ub_checks {
+                    self.visit_rvalue(rvalue, loc);
+                }
+            }
             _ => {}
         }
-        self.super_statement(statement, loc)
     }
 
     fn visit_terminator(&mut self, terminator: &Terminator<'tcx>, loc: Location) {
@@ -199,7 +205,9 @@ impl<'tcx> Visitor<'tcx> for CostChecker<'_, 'tcx> {
                 bug!("{kind:?} should not be in runtime MIR");
             }
         }
-        self.super_terminator(terminator, loc)
+        if self.discount_ub_checks {
+            self.super_terminator(terminator, loc);
+        }
     }
 }
 

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::LazyCell;
 
 use rustc_data_structures::fx::FxHashSet;
 use rustc_index::IndexVec;
@@ -80,7 +81,9 @@ impl<'tcx> crate::MirPass<'tcx> for ReferencePropagation {
     #[instrument(level = "trace", skip(self, tcx, body))]
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         debug!(def_id = ?body.source.def_id());
-        move_to_copy_pointers(tcx, body);
+        if !move_to_copy_pointers(tcx, body) {
+            return;
+        }
         while propagate_ssa(tcx, body) {}
     }
 }
@@ -90,13 +93,20 @@ impl<'tcx> crate::MirPass<'tcx> for ReferencePropagation {
 /// pointee (Miri always considers the place deinitialized). CopyProp has a similar trick to
 /// turn [`Operand::Move`] into [`Operand::Copy`] when required for an optimization, but in this
 /// pass we just turn all moves of pointers into copies because pointers should be by-value anyway.
-fn move_to_copy_pointers<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
-    let mut visitor = MoveToCopyVisitor { tcx, local_decls: &body.local_decls };
+fn move_to_copy_pointers<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) -> bool {
+    let mut visitor = MoveToCopyVisitor {
+        tcx,
+        local_decls: &body.local_decls,
+        has_candidate: false,
+    };
     for (bb, data) in body.basic_blocks.as_mut_preserves_cfg().iter_enumerated_mut() {
         visitor.visit_basic_block_data(bb, data);
     }
 
+    return visitor.has_candidate;
+
     struct MoveToCopyVisitor<'a, 'tcx> {
+        has_candidate: bool,
         tcx: TyCtxt<'tcx>,
         local_decls: &'a IndexVec<Local, LocalDecl<'tcx>>,
     }
@@ -104,6 +114,29 @@ fn move_to_copy_pointers<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
     impl<'a, 'tcx> MutVisitor<'tcx> for MoveToCopyVisitor<'a, 'tcx> {
         fn tcx(&self) -> TyCtxt<'tcx> {
             self.tcx
+        }
+
+        fn visit_assign(
+            &mut self,
+            place: &mut Place<'tcx>,
+            rvalue: &mut Rvalue<'tcx>,
+            loc: Location,
+        ) {
+            // Only the assignments handled in compute_replacement can establish
+            // a target. Keep converting moves even after finding a candidate.
+            if !self.has_candidate
+                && let Some(local) = place.as_local()
+                && self.local_decls[local].ty.is_any_ptr()
+            {
+                self.has_candidate = match rvalue {
+                    Rvalue::Ref(..) | Rvalue::RawPtr(..) => true,
+                    Rvalue::Use(Operand::Copy(rhs) | Operand::Move(rhs), _) => {
+                        rhs.as_local().is_some()
+                    }
+                    _ => false,
+                };
+            }
+            self.super_assign(place, rvalue, loc);
         }
 
         fn visit_operand(&mut self, operand: &mut Operand<'tcx>, loc: Location) {
@@ -121,7 +154,9 @@ fn propagate_ssa<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) -> bool {
     let typing_env = body.typing_env(tcx);
     let ssa = SsaLocals::new(tcx, body, typing_env);
 
-    let mut replacer = compute_replacement(tcx, body, ssa);
+    let Some(mut replacer) = compute_replacement(tcx, body, ssa) else {
+        return false;
+    };
     debug!(?replacer.targets);
     debug!(?replacer.allowed_replacements);
     debug!(?replacer.storage_to_remove);
@@ -150,17 +185,15 @@ fn compute_replacement<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     ssa: SsaLocals,
-) -> Replacer<'tcx> {
-    let always_live_locals = always_storage_live_locals(body);
+) -> Option<Replacer<'tcx>> {
+    let always_live_locals = LazyCell::new(|| always_storage_live_locals(body));
 
-    // Compute which locals have a single `StorageLive` statement ever.
-    let storage_live = StorageLiveLocals::new(body, &always_live_locals);
+    // Only direct borrows of locals with storage markers need a count.
+    let mut storage_live = None;
 
-    // Compute `MaybeStorageDead` dataflow to check that we only replace when the pointee is
-    // definitely live.
-    let mut maybe_dead = MaybeStorageDead::new(Cow::Owned(always_live_locals))
-        .iterate_to_fixpoint(tcx, body, None)
-        .into_results_cursor(body);
+    // A reborrow or a local without storage markers needs no dataflow.
+    // Share one cursor once a replacement actually depends on liveness.
+    let mut maybe_dead = None;
 
     // Map for each local to the pointee.
     let mut targets = IndexVec::from_elem(Value::Unknown, &body.local_decls);
@@ -168,7 +201,8 @@ fn compute_replacement<'tcx>(
     // reborrowed references.
     let mut storage_to_remove = DenseBitSet::new_empty(body.local_decls.len());
 
-    let fully_replaceable_locals = fully_replaceable_locals(&ssa);
+    // Only mutable pointers need a whole-body check of their copy classes.
+    let mut replaceable = None;
 
     // Returns true iff we can use `place` as a pointee.
     //
@@ -190,15 +224,18 @@ fn compute_replacement<'tcx>(
     // - DEF does not dominate SL. Then there is a `START_BLOCK -> SL` path not including DEF.
     //   But we can extend this path to USE, meaning there is also a `START_BLOCK -> USE` path not
     //   including DEF. This violates the DEF dominates USE condition, and so is impossible.
-    let is_constant_place = |place: Place<'_>| {
+    let mut is_constant_place = |place: Place<'_>| {
         // We only allow `Deref` as the first projection, to avoid surprises.
         if let Some((&PlaceElem::Deref, rest)) = place.projection.split_first() {
             // `place == (*some_local).xxx`, it is constant only if `some_local` is constant.
             // We approximate constness using SSAness.
             ssa.is_ssa(place.local) && rest.iter().all(PlaceElem::is_stable_offset)
         } else {
-            storage_live.has_single_storage(place.local)
-                && place.projection[..].iter().all(PlaceElem::is_stable_offset)
+            place.projection[..].iter().all(PlaceElem::is_stable_offset)
+                && (always_live_locals.contains(place.local)
+                    || storage_live
+                        .get_or_insert_with(|| StorageLiveLocals::new(body, &always_live_locals))
+                        .has_single_storage(place.local))
         }
     };
 
@@ -208,11 +245,16 @@ fn compute_replacement<'tcx>(
             // statements should not make it much harder for LLVM to optimize.
             storage_to_remove.insert(target.local);
             true
+        } else if always_live_locals.contains(target.local) {
+            true
         } else {
-            // This is a proper dereference. We can only allow it if `target` is live.
-            maybe_dead.seek_after_primary_effect(loc);
-            let maybe_dead = maybe_dead.get().contains(target.local);
-            !maybe_dead
+            let cursor = maybe_dead.get_or_insert_with(|| {
+                MaybeStorageDead::new(Cow::Borrowed(&always_live_locals))
+                    .iterate_to_fixpoint(tcx, body, None)
+                    .into_results_cursor(body)
+            });
+            cursor.seek_after_primary_effect(loc);
+            !cursor.get().contains(target.local)
         }
     };
 
@@ -234,7 +276,9 @@ fn compute_replacement<'tcx>(
         let needs_unique = ty.is_mutable_ptr();
 
         // If this a mutable reference that we cannot fully replace, mark it as unknown.
-        if needs_unique && !fully_replaceable_locals.contains(local) {
+        if needs_unique
+            && !replaceable.get_or_insert_with(|| fully_replaceable_locals(&ssa)).contains(local)
+        {
             debug!("not fully replaceable");
             continue;
         }
@@ -284,25 +328,36 @@ fn compute_replacement<'tcx>(
 
     debug!(?targets);
 
+    // Without a known target neither the finder nor the rewrite visitor
+    // can change the body, including debug references and storage markers.
+    if targets.iter().all(|target| matches!(target, Value::Unknown)) {
+        debug_assert!(storage_to_remove.is_empty());
+        return None;
+    }
+
     let mut finder =
         ReplacementFinder { targets, can_perform_opt, allowed_replacements: FxHashSet::default() };
-    let reachable_blocks = traversal::reachable_as_bitset(body);
+    // The SSA pass already cached reverse postorder. When it covers the
+    // entire CFG, no second graph walk or visited set is needed. Preserve
+    // block order: finding a failed mutable replacement can invalidate a target.
+    let reachable_blocks = (body.basic_blocks.reverse_postorder().len() != body.basic_blocks.len())
+        .then(|| traversal::reachable_as_bitset(body));
     for (bb, bbdata) in body.basic_blocks.iter_enumerated() {
         // Only visit reachable blocks as we rely on dataflow.
-        if reachable_blocks.contains(bb) {
+        if reachable_blocks.as_ref().is_none_or(|blocks| blocks.contains(bb)) {
             finder.visit_basic_block_data(bb, bbdata);
         }
     }
 
     let allowed_replacements = finder.allowed_replacements;
-    return Replacer {
+    return Some(Replacer {
         tcx,
         targets: finder.targets,
-        remap_var_debug_infos: IndexVec::from_elem(None, body.local_decls()),
+        remap_var_debug_infos: None,
         storage_to_remove,
         allowed_replacements,
         any_replacement: false,
-    };
+    });
 
     struct ReplacementFinder<'tcx, F> {
         targets: IndexVec<Local, Value<'tcx>>,
@@ -378,7 +433,7 @@ fn fully_replaceable_locals(ssa: &SsaLocals) -> DenseBitSet<Local> {
 struct Replacer<'tcx> {
     tcx: TyCtxt<'tcx>,
     targets: IndexVec<Local, Value<'tcx>>,
-    remap_var_debug_infos: IndexVec<Local, Option<Local>>,
+    remap_var_debug_infos: Option<IndexVec<Local, Option<Local>>>,
     storage_to_remove: DenseBitSet<Local>,
     allowed_replacements: FxHashSet<(Local, Location)>,
     any_replacement: bool,
@@ -403,7 +458,11 @@ impl<'tcx> MutVisitor<'tcx> for Replacer<'tcx> {
                 new_local = target.local;
             }
             if place.local != new_local {
-                self.remap_var_debug_infos[place.local] = Some(new_local);
+                // Only a remapped variable can affect a subsequent dead assignment.
+                let remap = self
+                    .remap_var_debug_infos
+                    .get_or_insert_with(|| IndexVec::from_elem(None, &self.targets));
+                remap[place.local] = Some(new_local);
                 place.local = new_local;
 
                 self.any_replacement = true;
@@ -420,7 +479,9 @@ impl<'tcx> MutVisitor<'tcx> for Replacer<'tcx> {
         location: Location,
     ) {
         let StmtDebugInfo::DeadAssign((place, _)) = stmt_debuginfo;
-        if let Some(target) = self.remap_var_debug_infos[place.local] {
+        if let Some(remap) = &self.remap_var_debug_infos
+            && let Some(target) = remap[place.local]
+        {
             place.local = target;
             self.any_replacement = true;
         }

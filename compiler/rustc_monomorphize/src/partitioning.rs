@@ -380,11 +380,7 @@ fn merge_codegen_units<'tcx>(
         }
         let cgu_dst = &mut codegen_units[max_codegen_units - 1];
 
-        // Move the items from `cgu_src` to `cgu_dst`. Some of them may be
-        // duplicate inlined items, in which case the destination CGU is
-        // unaffected. Recalculate size estimates afterwards.
-        cgu_dst.items_mut().append(cgu_src.items_mut());
-        cgu_dst.compute_size_estimate();
+        cgu_dst.append_items(&mut cgu_src);
 
         if incremental {
             let src_names = cgu_contents.remove(&cgu_src.name());
@@ -427,11 +423,7 @@ fn merge_codegen_units<'tcx>(
         let mut smallest = codegen_units.pop().unwrap();
         let second_smallest = codegen_units.last_mut().unwrap();
 
-        // Move the items from `smallest` to `second_smallest`. Some of them
-        // may be duplicate inlined items, in which case the destination CGU is
-        // unaffected. Recalculate size estimates afterwards.
-        second_smallest.items_mut().append(smallest.items_mut());
-        second_smallest.compute_size_estimate();
+        second_smallest.append_items(&mut smallest);
         let merged = codegen_units.len() - 1;
         restore_size_order(codegen_units, merged);
     }
