@@ -337,10 +337,14 @@ fn compute_replacement<'tcx>(
 
     let mut finder =
         ReplacementFinder { targets, can_perform_opt, allowed_replacements: FxHashSet::default() };
-    let reachable_blocks = traversal::reachable_as_bitset(body);
+    // The SSA pass already cached reverse postorder. When it covers the
+    // entire CFG, no second graph walk or visited set is needed. Preserve
+    // block order: finding a failed mutable replacement can invalidate a target.
+    let reachable_blocks = (body.basic_blocks.reverse_postorder().len() != body.basic_blocks.len())
+        .then(|| traversal::reachable_as_bitset(body));
     for (bb, bbdata) in body.basic_blocks.iter_enumerated() {
         // Only visit reachable blocks as we rely on dataflow.
-        if reachable_blocks.contains(bb) {
+        if reachable_blocks.as_ref().is_none_or(|blocks| blocks.contains(bb)) {
             finder.visit_basic_block_data(bb, bbdata);
         }
     }
