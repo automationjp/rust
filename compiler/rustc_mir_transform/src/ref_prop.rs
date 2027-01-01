@@ -279,11 +279,14 @@ fn compute_replacement<'tcx>(
         // Whether the current local is subject to the uniqueness rule.
         let needs_unique = ty.is_mutable_ptr();
 
-        // If this a mutable reference that we cannot fully replace, mark it as unknown.
+        // A direct use already rules out full replacement. If there are
+        // no copy classes, the local's own count is also sufficient.
         if needs_unique
-            && !replaceable
-                .get_or_insert_with(|| fully_replaceable_locals(&ssa, direct_uses))
-                .contains(local)
+            && (direct_uses[local] != 0
+                || (!ssa.copy_classes().is_empty()
+                    && !replaceable
+                        .get_or_insert_with(|| fully_replaceable_locals(&ssa, direct_uses))
+                        .contains(local)))
         {
             debug!("not fully replaceable");
             continue;
