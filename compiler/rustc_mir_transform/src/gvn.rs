@@ -1568,6 +1568,26 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             }
         }
 
+        // Different dynamic values may still have a known unsigned order.
+        // Each such relation requires at least one binary producer. Signed
+        // and char comparisons, in contrast, need two known constants.
+        if lhs != rhs
+            && matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+        {
+            let dynamic = |v| matches!(self.evaluated[v], Some(None));
+            match lhs_ty.kind() {
+                ty::Int(_) | ty::Char if dynamic(lhs) || dynamic(rhs) => return None,
+                ty::Uint(_)
+                    if dynamic(lhs) && dynamic(rhs)
+                        && !matches!(self.get(lhs), Value::BinaryOp(..))
+                        && !matches!(self.get(rhs), Value::BinaryOp(..)) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
         // The remaining rules for these operations require at least one
         // constant, except for subtraction and XOR of identical operands.
         // Some(None) is a cached failure. None is still unevaluated.
