@@ -54,7 +54,7 @@ pub(super) struct SsaLocals {
 /// propagation rewrites operands in copy assignments too, so they count.
 pub(super) struct SsaUses {
     assignments: IndexVec<Local, Set1<DefLocation>>,
-    direct_uses: IndexVec<Local, u32>,
+    direct_uses: IndexVec<Local, u8>,
 }
 
 impl SsaUses {
@@ -65,7 +65,7 @@ impl SsaUses {
     ) -> Self {
         let mut direct_uses = IndexVec::from_elem(0, &body.local_decls);
         let assignments =
-            SsaVisitor::collect(tcx, body, typing_env, None, Some(&mut direct_uses)).assignments;
+            SsaVisitor::collect(tcx, body, typing_env, None, &mut direct_uses).assignments;
         Self { assignments, direct_uses }
     }
 
@@ -73,7 +73,7 @@ impl SsaUses {
         matches!(self.assignments[local], Set1::One(_))
     }
 
-    pub(super) fn num_direct_uses(&self, local: Local) -> u32 {
+    pub(super) fn num_direct_uses(&self, local: Local) -> u8 {
         self.direct_uses[local]
     }
 }
@@ -108,13 +108,33 @@ impl SsaDefinitions {
     }
 }
 
-impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
+trait CountUses: std::fmt::Debug {
+    fn record(&mut self, local: Local);
+}
+
+// Range propagation only distinguishes no uses, one use and repeated uses.
+impl CountUses for &mut IndexVec<Local, u8> {
+    fn record(&mut self, local: Local) {
+        self[local] = self[local].saturating_add(1);
+    }
+}
+
+// Reference propagation subtracts copies later and needs the exact count.
+impl CountUses for Option<&mut IndexSlice<Local, u32>> {
+    fn record(&mut self, local: Local) {
+        if let Some(uses) = self {
+            uses[local] += 1;
+        }
+    }
+}
+
+impl<'a, 'tcx, C: CountUses> SsaVisitor<'a, 'tcx, C> {
     fn collect(
         tcx: TyCtxt<'tcx>,
         body: &'a Body<'tcx>,
         typing_env: ty::TypingEnv<'tcx>,
         assignment_order: Option<&'a mut Vec<Local>>,
-        direct_uses: Option<&'a mut IndexSlice<Local, u32>>,
+        direct_uses: C,
     ) -> Self {
         let assignments = IndexVec::from_elem(Set1::Empty, &body.local_decls);
         let dominators = body.basic_blocks.dominators();
@@ -271,18 +291,18 @@ impl SsaLocals {
     }
 }
 
-struct SsaVisitor<'a, 'tcx> {
+struct SsaVisitor<'a, 'tcx, C> {
     body: &'a Body<'tcx>,
     dominators: &'a Dominators<BasicBlock>,
     assignments: IndexVec<Local, Set1<DefLocation>>,
     // Only SsaLocals needs the order of definitions to build copy classes.
     assignment_order: Option<&'a mut Vec<Local>>,
-    direct_uses: Option<&'a mut IndexSlice<Local, u32>>,
+    direct_uses: C,
     // Track locals that are immutably borrowed, so we can check their type is `Freeze` later.
     borrowed_locals: BorrowedLocals,
 }
 
-impl SsaVisitor<'_, '_> {
+impl<C> SsaVisitor<'_, '_, C> {
     fn check_dominates(&mut self, local: Local, loc: Location) {
         let set = &mut self.assignments[local];
         let assign_dominates = match *set {
@@ -298,7 +318,7 @@ impl SsaVisitor<'_, '_> {
     }
 }
 
-impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
+impl<'tcx, C: CountUses> Visitor<'tcx> for SsaVisitor<'_, 'tcx, C> {
     fn visit_local(&mut self, local: Local, ctxt: PlaceContext, loc: Location) {
         if ctxt.may_observe_address() {
             self.borrowed_locals.insert(local, self.body.local_decls.len());
@@ -314,9 +334,7 @@ impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
             // Shared borrows are checked for Freeze after the traversal.
             PlaceContext::NonMutatingUse(_) => {
                 self.check_dominates(local, loc);
-                if let Some(uses) = &mut self.direct_uses {
-                    uses[local] += 1;
-                }
+                self.direct_uses.record(local);
             }
             PlaceContext::NonUse(_) => {}
         }
