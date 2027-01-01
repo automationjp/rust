@@ -7,3 +7,7 @@ pub fn count(xs: &[u32]) -> u64 {
 pub fn controls(x: u32) -> (Option<u8>, Option<u8>) {
     (weights::large(x), weights::opaque(x))
 }
+
+pub fn reductions(x: u32) -> (Option<u8>, Option<u8>, Option<u8>) {
+    (weights::product(x), weights::chained(x), weights::mapped_chain(x))
+}

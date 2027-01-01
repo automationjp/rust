@@ -34,3 +34,40 @@ pub fn opaque(x: u32) -> Option<u8> {
         .sum();
     Some((sum % 17) as u8)
 }
+
+pub fn product(x: u32) -> Option<u8> {
+    if x > 65535 {
+        return None;
+    }
+    let product: u32 = [4096, 256, 16, 1]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(d, w)| (x / d % 16) * w)
+        .product();
+    Some((product % 17) as u8)
+}
+
+// Both folds use the same initial value as sum(), but each division depends
+// on the result of the previous one.
+pub fn chained(x: u32) -> Option<u8> {
+    if x > 65535 {
+        return None;
+    }
+    let value = [4096u32, 256, 16, 1]
+        .into_iter()
+        .zip([7u32, 5, 3, 1])
+        .fold(0u32, |acc, (d, w)| (x + d) / (acc | w));
+    Some((value % 17) as u8)
+}
+
+pub fn mapped_chain(x: u32) -> Option<u8> {
+    if x > 65535 {
+        return None;
+    }
+    let value = [4096u32, 256, 16, 1]
+        .into_iter()
+        .zip([7u32, 5, 3, 1])
+        .map(|(d, w)| (x + d, w))
+        .fold(0u32, |acc, (v, w)| v / (acc | w));
+    Some((value % 17) as u8)
+}

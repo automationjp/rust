@@ -255,11 +255,29 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
             } => {
                 let Some((did, _)) = func.const_fn_def() else { return false };
                 if let Some((producer, local, next)) = zip {
+                    let [iter, _, reducer] = &args[..] else { return false };
                     if folded
                         || did.krate != producer
-                        || tcx.opt_item_name(did).is_none_or(|name| name.as_str() != "fold")
                         || bb != next
-                        || args.first().and_then(|a| a.node.place()) != Some(local)
+                        || iter.node.place() != Some(local)
+                        || tcx.opt_item_name(did).is_none_or(|name| name.as_str() != "fold")
+                    {
+                        return false;
+                    }
+                    // A user fold can hide expensive loop-carried work behind a small MIR
+                    // body. For map(...).sum() and map(...).product(), core's adapter
+                    // captures the mapper and a reduction closure from core itself.
+                    let ty::Closure(adapter, env) = reducer.node.ty(body, tcx).kind() else {
+                        return false;
+                    };
+                    if adapter.krate != producer {
+                        return false;
+                    }
+                    let captures = env.as_closure().upvar_tys();
+                    if captures.len() != 2
+                        || !captures.iter().any(|ty| {
+                            matches!(ty.kind(), ty::Closure(op, _) if op.krate == producer)
+                        })
                     {
                         return false;
                     }

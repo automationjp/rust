@@ -35,6 +35,9 @@ fn main() {
             .stdout_utf8();
         let local = |name: &str| items.contains(&format!("MONO_ITEM fn weights::{name} @@"));
         assert_eq!(local("weighted"), expected, "{items}");
-        assert!(!local("large") && !local("opaque"), "{items}");
+        assert_eq!(local("product"), expected, "{items}");
+        for name in ["large", "opaque", "chained", "mapped_chain"] {
+            assert!(!local(name), "{name}\n{items}");
+        }
     }
 }
