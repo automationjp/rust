@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::cell::LazyCell;
 
 use rustc_data_structures::fx::FxHashSet;
-use rustc_index::{IndexSlice, IndexVec};
 use rustc_index::bit_set::DenseBitSet;
+use rustc_index::{IndexSlice, IndexVec};
 use rustc_middle::mir::visit::*;
 use rustc_middle::mir::*;
 use rustc_middle::ty::TyCtxt;
@@ -94,11 +94,8 @@ impl<'tcx> crate::MirPass<'tcx> for ReferencePropagation {
 /// turn [`Operand::Move`] into [`Operand::Copy`] when required for an optimization, but in this
 /// pass we just turn all moves of pointers into copies because pointers should be by-value anyway.
 fn move_to_copy_pointers<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) -> bool {
-    let mut visitor = MoveToCopyVisitor {
-        tcx,
-        local_decls: &body.local_decls,
-        has_candidate: false,
-    };
+    let mut visitor =
+        MoveToCopyVisitor { tcx, local_decls: &body.local_decls, has_candidate: false };
     for (bb, data) in body.basic_blocks.as_mut_preserves_cfg().iter_enumerated_mut() {
         visitor.visit_basic_block_data(bb, data);
     }
@@ -136,16 +133,19 @@ fn move_to_copy_pointers<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) -> bool
                     _ => false,
                 };
             }
-            self.super_assign(place, rvalue, loc);
+            // A destination contains no operands. Still visit every operand
+            // of the rvalue, including fields of aggregates.
+            self.visit_rvalue(rvalue, loc);
         }
 
-        fn visit_operand(&mut self, operand: &mut Operand<'tcx>, loc: Location) {
-            if let Operand::Move(place) = *operand {
-                if place.ty(self.local_decls, self.tcx).ty.is_any_ptr() {
-                    *operand = Operand::Copy(place);
-                }
+        fn visit_operand(&mut self, operand: &mut Operand<'tcx>, _: Location) {
+            // Only the operand itself can be a move. Its projections
+            // already participate in computing the final type.
+            if let Operand::Move(place) = *operand
+                && place.ty(self.local_decls, self.tcx).ty.is_any_ptr()
+            {
+                *operand = Operand::Copy(place);
             }
-            self.super_operand(operand, loc);
         }
     }
 }
