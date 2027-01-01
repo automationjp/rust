@@ -30,6 +30,19 @@ impl<'tcx> crate::MirPass<'tcx> for CopyProp {
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         debug!(def_id = ?body.source.def_id());
 
+        // Only direct local-to-local assignments can form a copy class.
+        // Look for the first candidate before computing SSA and dominators.
+        if !body.basic_blocks.iter().any(|data| {
+            data.statements.iter().any(|stmt| {
+                let Some((dest, Rvalue::Use(operand, _))) = stmt.kind.as_assign() else {
+                    return false;
+                };
+                dest.as_local().is_some() && operand.place().is_some_and(|p| p.as_local().is_some())
+            })
+        }) {
+            return;
+        }
+
         let typing_env = body.typing_env(tcx);
         let ssa = SsaLocals::new(tcx, body, typing_env, None);
 
@@ -73,8 +86,7 @@ impl<'tcx> crate::MirPass<'tcx> for CopyProp {
                             if unified.contains(local) && !storage_to_remove.contains(local)
                     )
                 })
-            })
-        {
+            }) {
             let maybe_uninit = MaybeUninitializedLocals
                 .iterate_to_fixpoint(tcx, body, Some("mir_opt::copy_prop"))
                 .into_results_cursor(body);
