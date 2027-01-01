@@ -197,8 +197,9 @@ fn compute_replacement<'tcx>(
     // Share one cursor once a replacement actually depends on liveness.
     let mut maybe_dead = None;
 
-    // Map for each local to the pointee.
-    let mut targets = IndexVec::from_elem(Value::Unknown, &body.local_decls);
+    // Until the first known pointee, every lookup is Unknown. A rejected
+    // candidate should not require a table for all locals or a scan of it.
+    let mut targets: Option<IndexVec<Local, Value<'tcx>>> = None;
     // Only reborrows need to remove storage markers. Defer the bitset until
     // the first such replacement, including those found while collapsing chains.
     let mut storage_to_remove = None;
@@ -265,9 +266,6 @@ fn compute_replacement<'tcx>(
     for (local, rvalue, location) in ssa.assignments(body) {
         debug!(?local);
 
-        // Only visit if we have something to do.
-        let Value::Unknown = targets[local] else { bug!() };
-
         let ty = body.local_decls[local].ty;
 
         // If this is not a reference or pointer, do nothing.
@@ -293,30 +291,30 @@ fn compute_replacement<'tcx>(
         }
 
         debug!(?rvalue);
-        match rvalue {
-            // This is a copy, just use the value we have in store for the previous one.
-            // As we are visiting in `assignment_order`, i.e. reverse postorder, `rhs` should
-            // have been visited before.
+        let target = match rvalue {
             Rvalue::Use(Operand::Copy(place) | Operand::Move(place), _) => {
-                if let Some(rhs) = place.as_local()
-                    && ssa.is_ssa(rhs)
+                let Some(rhs) = place.as_local() else { continue };
+                if !ssa.is_ssa(rhs) {
+                    continue;
+                }
+                // Reverse postorder puts the definition before its copies.
+                // Only look through immutable copies: mutable references
+                // might not be fully replaced.
+                if !needs_unique
+                    && let Some(known) = &targets
+                    && let Value::Pointer(..) = known[rhs]
                 {
-                    let target = targets[rhs];
-                    // Only see through immutable reference and pointers, as we do not know yet if
-                    // mutable references are fully replaced.
-                    if !needs_unique && matches!(target, Value::Pointer(..)) {
-                        targets[local] = target;
-                    } else {
-                        targets[local] =
-                            Value::Pointer(tcx.mk_place_deref(rhs.into()), needs_unique);
-                    }
+                    known[rhs]
+                } else {
+                    Value::Pointer(tcx.mk_place_deref(rhs.into()), needs_unique)
                 }
             }
             Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
                 let mut place = *place;
                 // Try to see through `place` in order to collapse reborrow chains.
                 if let Some((&PlaceElem::Deref, rest)) = place.projection.split_first()
-                    && let Value::Pointer(target, inner_needs_unique) = targets[place.local]
+                    && let Some(known) = &targets
+                    && let Value::Pointer(target, inner_needs_unique) = known[place.local]
                     // Only see through immutable reference and pointers, as we do not know yet if
                     // mutable references are fully replaced.
                     && !inner_needs_unique
@@ -326,23 +324,24 @@ fn compute_replacement<'tcx>(
                     place = target.project_deeper(rest, tcx);
                 }
                 assert_ne!(place.local, local);
-                if is_constant_place(place) {
-                    targets[local] = Value::Pointer(place, needs_unique);
+                if !is_constant_place(place) {
+                    continue;
                 }
+                Value::Pointer(place, needs_unique)
             }
-            // We do not know what to do, so keep as not-a-pointer.
-            _ => {}
-        }
+            _ => continue,
+        };
+        let known =
+            targets.get_or_insert_with(|| IndexVec::from_elem(Value::Unknown, &body.local_decls));
+        let Value::Unknown = known[local] else { bug!() };
+        known[local] = target;
     }
 
     debug!(?targets);
-
-    // Without a known target neither the finder nor the rewrite visitor
-    // can change the body, including debug references and storage markers.
-    if targets.iter().all(|target| matches!(target, Value::Unknown)) {
+    let Some(targets) = targets else {
         debug_assert!(storage_to_remove.is_none());
         return None;
-    }
+    };
 
     let mut finder =
         ReplacementFinder { targets, can_perform_opt, allowed_replacements: FxHashSet::default() };
