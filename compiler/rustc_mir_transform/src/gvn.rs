@@ -587,13 +587,32 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
     fn eval_to_const_inner(&mut self, value: VnIndex) -> Option<OpTy<'tcx>> {
         use Value::*;
         let ty = self.ty(value);
+        let operation = self.get(value);
+        // These result types cannot take the ZST shortcut below. If the first
+        // required input already failed evaluation, avoid a layout query.
+        // In particular, do not skip an unevaluated lhs just because the rhs failed.
+        if matches!(ty.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_)) {
+            match operation {
+                Projection(base, _)
+                | Discriminant(base)
+                | UnaryOp(_, base)
+                | BinaryOp(_, base, _)
+                | Cast { value: base, .. }
+                    if matches!(self.evaluated[base], Some(None)) =>
+                {
+                    return None;
+                }
+                RuntimeChecks(_) => return None,
+                _ => {}
+            }
+        }
         // Avoid computing layouts inside a coroutine, as that can cause cycles.
         let ty = if !self.is_coroutine || ty.is_scalar() {
             self.ecx.layout_of(ty).ok()?
         } else {
             return None;
         };
-        let op = match self.get(value) {
+        let op = match operation {
             _ if ty.is_zst() => ImmTy::uninit(ty).into(),
 
             Opaque(_) | Argument(_) => return None,
