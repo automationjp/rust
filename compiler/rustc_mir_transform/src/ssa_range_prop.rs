@@ -188,6 +188,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         let source = Location { block: bb, statement_index: data.statements.len() };
         let prior = self.get_range(&input, source);
         // Only record facts for an edge that is the sole entry to its target.
+        let unsigned = matches!(self.local_decls[input.local].ty.kind(), ty::Uint(_));
         let mut record = |outcome: bool, start, end| {
             let Some(target) = (if outcome == expected { Some(hit) } else { miss }) else {
                 return;
@@ -202,6 +203,19 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
         };
         if matches!(op, BinOp::Eq | BinOp::Ne) {
             record(op == BinOp::Eq, bits, bits);
+            // Excluding an endpoint keeps the interval contiguous. For an
+            // interior value the unequal edge would need two disjoint ranges.
+            if unsigned {
+                let WrappingRange { start, end } =
+                    prior.unwrap_or(WrappingRange { start: 0, end: max });
+                if start < end {
+                    if bits == start {
+                        record(op == BinOp::Ne, start + 1, end);
+                    } else if bits == end {
+                        record(op == BinOp::Ne, start, end - 1);
+                    }
+                }
+            }
         } else if let Some((lower, last)) = split_unsigned(op, bits, max) {
             record(lower, 0, last);
             record(!lower, last + 1, max);
