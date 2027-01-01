@@ -324,12 +324,26 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             if ty != self.local_decls[right.as_local()?].ty {
                 return None;
             }
-            let a = self.get_range(&left, location)?;
-            let b = self.get_range(&right, location)?;
+            let left_range = self.get_range(&left, location);
+            // A mask bounds AND from above and a tag bounds OR from
+            // below, even if the other input is completely unknown.
+            if left_range.is_none() && !matches!(op, BinOp::BitAnd | BinOp::BitOr) {
+                return None;
+            }
+            let right_range = self.get_range(&right, location);
             let width =
                 uint.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
             let max = rustc_abi::Size::from_bits(width).unsigned_int_max();
-            return Some((left, pair_range(*op, a, b, max)?, false));
+            let range = match (left_range, right_range) {
+                (Some(a), Some(b)) => pair_range(*op, a, b, max)?,
+                (Some(r), None) | (None, Some(r)) if r.start <= r.end => match op {
+                    BinOp::BitAnd if r.end < max => WrappingRange { start: 0, end: r.end },
+                    BinOp::BitOr if r.start > 0 => WrappingRange { start: r.start, end: max },
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            return Some((left, range, false));
         }
         if matches!(
             op,
