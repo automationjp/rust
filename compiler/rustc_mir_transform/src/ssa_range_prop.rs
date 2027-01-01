@@ -259,7 +259,7 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             return (range.start <= range.end && range.end <= max).then_some((input, range, false));
         }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };
-        if matches!(op, BinOp::Add | BinOp::Sub) {
+        if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl) {
             if self.ranges.is_empty() {
                 return None;
             }
@@ -273,13 +273,23 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             let input = operand.place()?;
             let prior = self.get_range(&input, location)?;
             let ty = self.local_decls[input.as_local()?].ty;
-            if !matches!(ty.kind(), ty::Uint(_)) || constant.ty() != ty {
-                return None;
-            }
+            let ty::Uint(src) = ty.kind() else { return None };
             let n = constant.try_to_scalar_int()?;
-            let size = n.size();
-            let range =
-                offset_range(*op, prior, n.to_bits(size), constant_left, size.unsigned_int_max())?;
+            let bits = n.to_bits(n.size());
+            let range = if *op == BinOp::Shl {
+                let width =
+                    src.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+                if constant_left || bits >= u128::from(width) {
+                    return None;
+                }
+                let max = rustc_abi::Size::from_bits(width).unsigned_int_max();
+                offset_range(BinOp::Mul, prior, 1_u128 << bits, false, max)?
+            } else {
+                if constant.ty() != ty {
+                    return None;
+                }
+                offset_range(*op, prior, bits, constant_left, n.size().unsigned_int_max())?
+            };
             return Some((input, range, false));
         }
         if !matches!(op, BinOp::Rem | BinOp::Div | BinOp::BitAnd | BinOp::Shr) {
@@ -391,6 +401,11 @@ fn offset_range(
         return None;
     }
     match op {
+        // A fixed stride preserves order only if no input can wrap.
+        BinOp::Mul => {
+            let last = end.checked_mul(n)?;
+            (last <= max).then_some(WrappingRange { start: start * n, end: last })
+        }
         BinOp::Add if end <= max - n => {
             Some(WrappingRange { start: start + n, end: end + n })
         }
