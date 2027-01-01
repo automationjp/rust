@@ -451,24 +451,18 @@ fn compute_copy_classes(ssa: &mut SsaLocals, body: &Body<'_>) {
 
 #[derive(Debug)]
 pub(crate) struct StorageLiveLocals {
-    /// Set of "StorageLive" statements for each local.
-    storage_live: IndexVec<Local, Set1<DefLocation>>,
+    storage_live: IndexVec<Local, u8>,
 }
 
 impl StorageLiveLocals {
-    pub(crate) fn new(
-        body: &Body<'_>,
-        always_storage_live_locals: &DenseBitSet<Local>,
-    ) -> StorageLiveLocals {
-        let mut storage_live = IndexVec::from_elem(Set1::Empty, &body.local_decls);
-        for local in always_storage_live_locals.iter() {
-            storage_live[local] = Set1::One(DefLocation::Argument);
-        }
-        for (block, bbdata) in body.basic_blocks.iter_enumerated() {
-            for (statement_index, statement) in bbdata.statements.iter().enumerate() {
+    pub(crate) fn new(body: &Body<'_>) -> StorageLiveLocals {
+        // Only marked locals reach this check. Each statement is visited
+        // once, so we can count distinct markers without storing locations.
+        let mut storage_live = IndexVec::from_elem(0_u8, &body.local_decls);
+        for bbdata in body.basic_blocks.iter() {
+            for statement in &bbdata.statements {
                 if let StatementKind::StorageLive(local) = statement.kind {
-                    storage_live[local]
-                        .insert(DefLocation::Assignment(Location { block, statement_index }));
+                    storage_live[local] = storage_live[local].saturating_add(1);
                 }
             }
         }
@@ -478,7 +472,7 @@ impl StorageLiveLocals {
 
     #[inline]
     pub(crate) fn has_single_storage(&self, local: Local) -> bool {
-        matches!(self.storage_live[local], Set1::One(_))
+        self.storage_live[local] == 1
     }
 }
 

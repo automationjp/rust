@@ -234,7 +234,7 @@ fn compute_replacement<'tcx>(
             place.projection[..].iter().all(PlaceElem::is_stable_offset)
                 && (always_live_locals.contains(place.local)
                     || storage_live
-                        .get_or_insert_with(|| StorageLiveLocals::new(body, &always_live_locals))
+                        .get_or_insert_with(|| StorageLiveLocals::new(body))
                         .has_single_storage(place.local))
         }
     };
