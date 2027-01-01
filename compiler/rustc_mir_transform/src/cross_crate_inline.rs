@@ -142,6 +142,25 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
     if statements > limit {
         return false;
     }
+
+    // Storage markers and nops are free. If even the raw lengths fit, the
+    // closure cannot overflow its budget and we never need to classify them.
+    if is_closure
+        && mir
+            .basic_blocks
+            .iter()
+            .try_fold(limit - statements, |left, block| left.checked_sub(block.statements.len()))
+            .is_some()
+    {
+        return true;
+    }
+
+    if statements == 1
+        && mir[START_BLOCK].statements.len() < limit
+        && matches!(mir[START_BLOCK].terminator.kind, TerminatorKind::Return)
+    {
+        return true;
+    }
     const GUARDED_CAST_COST: usize = 5;
     let mut checker = CostChecker { tcx, callee_body: mir, calls: 0, landing_pads: 0, resumes: 0 };
 

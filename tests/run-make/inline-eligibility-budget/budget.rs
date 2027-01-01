@@ -37,3 +37,18 @@ pub fn extra_step(x: u32) -> u8 {
     assert!(x <= 255);
     (x as u8) ^ 1
 }
+
+pub fn identity(x: u32) -> u32 {
+    x
+}
+
+#[inline(never)]
+fn stop() -> ! {
+    loop {
+        std::hint::spin_loop();
+    }
+}
+
+pub fn diverge() -> ! {
+    stop()
+}
