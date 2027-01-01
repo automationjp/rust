@@ -33,11 +33,25 @@ pub fn quotient_edge(x: u8, y: u8) -> bool {
     if (x & 63) / ((y & 7) + 8) < 7 { true } else { x == 1 }
 }
 
+// On the success edge the divisor is in 1..=15. The zero check must
+// still panic even when the subsequent comparison is provably true.
 // CHECK-LABEL: fn maybe_zero(
-// CHECK: assert(
-// CHECK: = Rem(
-// CHECK: [[OK:_[0-9]+]] = Lt(
+// CHECK: [[ZERO:_[0-9]+]] = Eq(copy [[D:_[0-9]+]], const 0_u8);
+// CHECK: assert(!move [[ZERO]],
+// CHECK: = Rem({{.*}}, move [[D]]);
+// CHECK: [[OK:_[0-9]+]] = const true;
 // CHECK: switchInt({{(copy|move)}} [[OK]])
 pub fn maybe_zero(x: u8, y: u8) -> bool {
     if x % (y & 15) < 15 { true } else { x == 1 }
+}
+
+// 14 % 15 is 14, so the stricter comparison cannot fold.
+// CHECK-LABEL: fn maybe_zero_edge(
+// CHECK: [[ZERO2:_[0-9]+]] = Eq(copy [[D2:_[0-9]+]], const 0_u8);
+// CHECK: assert(!move [[ZERO2]],
+// CHECK: = Rem({{.*}}, move [[D2]]);
+// CHECK: [[EDGE:_[0-9]+]] = Lt({{.*}}, const 14_u8);
+// CHECK: switchInt({{(copy|move)}} [[EDGE]])
+pub fn maybe_zero_edge(x: u8, y: u8) -> bool {
+    if x % (y & 15) < 14 { true } else { x == 1 }
 }
