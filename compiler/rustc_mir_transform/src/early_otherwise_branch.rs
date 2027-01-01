@@ -7,7 +7,6 @@ use rustc_middle::ty::{self, Ty, TyCtxt};
 use tracing::trace;
 
 use super::simplify::simplify_cfg;
-use super::ssa::SsaLocals;
 use crate::PassPolicy;
 use crate::patch::MirPatch;
 
@@ -317,7 +316,7 @@ fn evaluate_candidate<'tcx>(
     if !otherwise_is_empty_unreachable
         && (need_hoist_discriminant
             || !unchanged_arguments
-                .get_or_insert_with(|| UnchangedArguments::new(tcx, body))
+                .get_or_insert_with(|| UnchangedArguments::new(body))
                 .can_hoist(body, child_place))
     {
         return None;
@@ -384,18 +383,23 @@ fn verify_candidate_branch<'tcx>(
 struct UnchangedArguments(DenseBitSet<Local>);
 
 impl UnchangedArguments {
-    fn new<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Self {
-        let ssa = SsaLocals::new(tcx, body, body.typing_env(tcx));
-        let mut arguments = DenseBitSet::new_empty(body.local_decls.len());
+    fn new(body: &Body<'_>) -> Self {
+        // Arguments are initialized on entry. Reject any subsequent writes,
+        // address observations, moves or storage changes in one walk. There is
+        // no need to construct SSA definitions or copy classes for other locals.
+        let mut arguments = DenseBitSet::new_empty(body.arg_count + 1);
         for arg in body.args_iter() {
-            if ssa.is_ssa(arg) && !ssa.borrowed_locals().contains(arg) {
-                arguments.insert(arg);
-            }
+            arguments.insert(arg);
         }
-        // SSA does not track storage lifetimes or invalidate moved places.
         VisitPlacesWith(|place: Place<'_>, context: PlaceContext| {
+            if place.local.as_usize() > body.arg_count {
+                return;
+            }
+            // A write through a pointer affects the pointee, not the pointer.
             if matches!(context, PlaceContext::NonMutatingUse(NonMutatingUseContext::Move))
                 || context.is_storage_marker()
+                || ((context.is_mutating_use() || context.may_observe_address())
+                    && place.projection.first() != Some(&PlaceElem::Deref))
             {
                 arguments.remove(place.local);
             }
@@ -405,7 +409,7 @@ impl UnchangedArguments {
     }
 
     fn can_hoist<'tcx>(&self, body: &Body<'tcx>, place: Place<'tcx>) -> bool {
-        // New temporaries added by this pass are outside the cached bitset.
+        // Only the return place and argument indices fit in this bitset.
         if !self.0.contains_loose(place.local) {
             return false;
         }
