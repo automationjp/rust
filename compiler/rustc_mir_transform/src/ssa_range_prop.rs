@@ -380,6 +380,38 @@ fn split_unsigned(op: BinOp, bits: u128, max: u128) -> Option<(bool, u128)> {
     Some((matches!(op, BinOp::Lt | BinOp::Le), last))
 }
 
+// Each explicit case excludes a value on the fallback edge. Only consecutive
+// exclusions at either end tighten a nonwrapping interval. With fewer than 16
+// targets, two small masks suffice even if the cases are out of order.
+fn otherwise_range(
+    input: WrappingRange,
+    values: impl Iterator<Item = u128>,
+) -> Option<WrappingRange> {
+    let WrappingRange { start, end } = input;
+    if start > end {
+        return None;
+    }
+    let mut low = 0_u16;
+    let mut high = 0_u16;
+    for value in values {
+        if value < start || value > end {
+            continue;
+        }
+        if value - start < 16 {
+            low |= 1 << (value - start);
+        }
+        if end - value < 16 {
+            high |= 1 << (end - value);
+        }
+    }
+    if (low | high) & 1 == 0 {
+        return None;
+    }
+    let start = start.checked_add(u128::from(low.trailing_ones()))?;
+    let end = end.checked_sub(u128::from(high.trailing_ones()))?;
+    (start <= end).then_some(WrappingRange { start, end })
+}
+
 fn narrow_range(prior: Option<WrappingRange>, next: WrappingRange) -> Option<WrappingRange> {
     let Some(old) = prior else { return Some(next) };
     if old.start > old.end {
@@ -642,8 +674,6 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
                     self.insert_range(place, target.start_location(), range);
                 }
 
-                // FIXME: The range for the otherwise target be extend to more types.
-                // For instance, `val` is within the range [4, 1) at the otherwise target of `matches!(val, 1 | 2 | 3)`.
                 let otherwise = targets.otherwise().start_location();
                 if is_bool
                     && let [val] = targets.all_values()
@@ -656,6 +686,23 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
                         WrappingRange { start: 0, end: 0 }
                     };
                     self.insert_range(place, otherwise, range);
+                } else if let ty::Uint(uint) = ty.kind()
+                    && matches!(discr, Operand::Copy(_))
+                    && place.as_local().is_some()
+                    && otherwise.block != START_BLOCK
+                    && otherwise.block != location.block
+                    && self.has_unique_predecessor(otherwise.block)
+                {
+                    let prior = self.get_range(&place, location).unwrap_or_else(|| {
+                        let width = uint
+                            .bit_width()
+                            .unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+                        WrappingRange::full(rustc_abi::Size::from_bits(width))
+                    });
+                    let values = targets.all_values().iter().map(|val| val.get());
+                    if let Some(range) = otherwise_range(prior, values) {
+                        self.insert_range(place, otherwise, range);
+                    }
                 }
             }
             _ => {}
