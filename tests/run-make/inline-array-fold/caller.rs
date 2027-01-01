@@ -32,3 +32,16 @@ pub fn methods(x: u32) -> (Option<u8>, Option<u8>, Option<u8>, Option<u8>) {
 pub fn divisors(x: u32) -> (u32, u32, u32, u32) {
     (weights::decimal(x), weights::from_input(x), weights::zero_lane(x), weights::reversed(x))
 }
+
+pub fn guarded_controls(x: u32) -> (Option<u8>, Option<u8>, Option<u8>, Option<u8>) {
+    (
+        weights::guarded_decimal(x),
+        weights::guarded_modulus(x),
+        weights::guarded_five(x),
+        weights::guarded_denominator(x),
+    )
+}
+
+pub fn overloaded(x: u32) -> Option<u8> {
+    weights::guarded_operator(x)
+}

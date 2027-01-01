@@ -214,8 +214,8 @@ fn cross_crate_inlinable(tcx: TyCtxt<'_>, def_id: LocalDefId) -> bool {
 }
 
 // At -O3, allowing LLVM to see a short integer reduction can make a
-// downstream loop vectorizable. A guarded result needs masked arithmetic,
-// but a straight-line fold can also use AVX2.
+// downstream loop vectorizable. Without masked arithmetic, restrict guarded
+// folds to short reductions whose division can become a shift or mask.
 fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) -> bool {
     if body.arg_count != 1
         || !(3..=8).contains(&body.basic_blocks.len())
@@ -225,6 +225,8 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
     }
     let input = body.local_decls[body.args_iter().next().unwrap()].ty;
     let straight = body.basic_blocks.len() == 3;
+    let guarded_avx2 = !straight && !tcx.sess.rust_target_features.contains(&sym::avx512f);
+    let narrow = straight || guarded_avx2;
     if straight {
         if input != tcx.types.u32 || body.return_ty() != tcx.types.u32 || tcx.sess.overflow_checks()
         {
@@ -232,10 +234,18 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
         }
     } else {
         let ty::Adt(result, args) = body.return_ty().kind() else { return false };
-        if !tcx.sess.rust_target_features.contains(&sym::avx512f)
-            || !matches!(input.kind(), ty::Uint(_))
+        if !matches!(input.kind(), ty::Uint(_))
             || !tcx.is_lang_item(result.did(), LangItem::Option)
             || !matches!(args.type_at(0).kind(), ty::Uint(_))
+        {
+            return false;
+        }
+        if guarded_avx2
+            && (input != tcx.types.u32
+                || args.type_at(0) != tcx.types.u8
+                || tcx.sess.overflow_checks()
+                || body.basic_blocks.len() != 6
+                || !matches!(body[START_BLOCK].terminator.kind, TerminatorKind::SwitchInt { .. }))
         {
             return false;
         }
@@ -244,7 +254,7 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
     let mut budget = limit.min(24).saturating_sub(body.basic_blocks.len());
     let mut lengths = [0; 2];
     let mut first_iter = None;
-    let mut nonzero = [false; 2];
+    let mut divisors = [false; 2];
     let mut second = None;
     let mut arrays = 0;
     let mut zip = None;
@@ -260,14 +270,15 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     if arrays == 2
                         || !matches!(elem.kind(), ty::Uint(_))
                         || !(2..=8).contains(&items.len())
-                        || (straight && (*elem != tcx.types.u32 || items.len() > 4))
+                        || (narrow && (*elem != tcx.types.u32 || items.len() > 4))
                         || !items.iter().all(|v| matches!(v, Operand::Constant(_)))
                     {
                         return false;
                     }
-                    if straight {
-                        nonzero[arrays] =
-                            items.iter().all(|op| unsigned_bits(op).is_some_and(|x| x > 0));
+                    if narrow {
+                        divisors[arrays] = items.iter().all(|op| {
+                            unsigned_bits(op).is_some_and(|x| cheap_divisor(x, guarded_avx2))
+                        });
                         if arrays == 0 {
                             first_iter = Some(*dest);
                         }
@@ -279,7 +290,7 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     }
                 }
                 // Follow the first array through IntoIter's transmute and wrappers.
-                StatementKind::Assign((dest, rhs)) if straight && arrays == 1 && nonzero[0] => {
+                StatementKind::Assign((dest, rhs)) if narrow && arrays == 1 && divisors[0] => {
                     let source = match rhs {
                         Rvalue::Cast(CastKind::Transmute, op, _) => op.place(),
                         Rvalue::Aggregate(AggregateKind::Adt(..), fields) => {
@@ -289,8 +300,8 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     };
                     first_iter = (source.is_some() && source == first_iter).then_some(*dest);
                 }
-                StatementKind::Assign(..) if straight && arrays == 2 && zip.is_none() => {
-                    nonzero = [false; 2];
+                StatementKind::Assign(..) if narrow && arrays == 2 && zip.is_none() => {
+                    divisors = [false; 2];
                 }
                 StatementKind::Assign(..) => {}
                 _ => return false,
@@ -344,10 +355,12 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     {
                         return false;
                     }
-                    if straight {
+                    if narrow {
                         let avx2 = rustc_span::Symbol::intern("avx2");
                         if !tcx.sess.rust_target_features.contains(&avx2)
-                            || !captures.iter().any(|ty| simple_lane_mapper(tcx, ty, nonzero))
+                            || !captures.iter().any(|ty| {
+                                simple_lane_mapper(tcx, ty, divisors, guarded_avx2)
+                            })
                         {
                             return false;
                         }
@@ -364,8 +377,8 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
                     {
                         return false;
                     }
-                    if straight {
-                        nonzero[0] &= first_iter.is_some() && left.node.place() == first_iter;
+                    if narrow {
+                        divisors[0] &= first_iter.is_some() && left.node.place() == first_iter;
                     }
                     zip = Some((did.krate, *destination, *target));
                 }
@@ -376,13 +389,30 @@ fn small_array_fold<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, limit: usize) ->
     folded
 }
 
+fn cheap_divisor(n: u128, guarded_avx2: bool) -> bool {
+    (1..=u128::from(u32::MAX)).contains(&n) && (!guarded_avx2 || n.is_power_of_two())
+}
+
 // Avoid duplicating calls or expensive loop bodies hidden inside the mapper.
-fn simple_lane_mapper(tcx: TyCtxt<'_>, capture: ty::Ty<'_>, nonzero: [bool; 2]) -> bool {
-    fn simple(expr: &hir::Expr<'_>, depth: u8, lanes: &[Option<hir::HirId>; 2]) -> bool {
+fn simple_lane_mapper(
+    tcx: TyCtxt<'_>,
+    capture: ty::Ty<'_>,
+    divisors: [bool; 2],
+    guarded_avx2: bool,
+) -> bool {
+    fn simple(
+        expr: &hir::Expr<'_>,
+        depth: u8,
+        lanes: &[Option<hir::HirId>; 2],
+        types: Option<&ty::TypeckResults<'_>>,
+    ) -> bool {
         use hir::BinOpKind::*;
         match expr.kind {
             hir::ExprKind::Path(_) | hir::ExprKind::Lit(_) => true,
             hir::ExprKind::Binary(op, lhs, rhs) if depth > 0 => {
+                if types.is_some_and(|types| types.is_method_call(expr)) {
+                    return false;
+                }
                 let cheap = match op.node {
                     Add | Sub | Mul | BitXor | BitAnd | BitOr | Shl | Shr => true,
                     Div | Rem => match rhs.kind {
@@ -390,7 +420,7 @@ fn simple_lane_mapper(tcx: TyCtxt<'_>, capture: ty::Ty<'_>, nonzero: [bool; 2]) 
                             matches!(
                                 lit.node,
                                 rustc_ast::LitKind::Int(n, _)
-                                    if (1..=u128::from(u32::MAX)).contains(&n.get())
+                                    if cheap_divisor(n.get(), types.is_some())
                             )
                         }
                         hir::ExprKind::Path(hir::QPath::Resolved(_, path)) => {
@@ -403,28 +433,28 @@ fn simple_lane_mapper(tcx: TyCtxt<'_>, capture: ty::Ty<'_>, nonzero: [bool; 2]) 
                     },
                     _ => false,
                 };
-                cheap && simple(lhs, depth - 1, lanes) && simple(rhs, depth - 1, lanes)
+                cheap && simple(lhs, depth - 1, lanes, types) && simple(rhs, depth - 1, lanes, types)
             }
             _ => false,
         }
     }
 
     let ty::Closure(mapper, _) = capture.kind() else { return false };
-    let Some(body) = mapper.as_local().and_then(|id| tcx.hir_maybe_body_owned_by(id)) else {
-        return false;
-    };
+    let Some(mapper) = mapper.as_local() else { return false };
+    let Some(body) = tcx.hir_maybe_body_owned_by(mapper) else { return false };
     let mut lanes = [None; 2];
     if let [param] = body.params
         && let hir::PatKind::Tuple(fields, _) = param.pat.kind
         && fields.len() == 2
     {
         for (i, field) in fields.iter().enumerate() {
-            if nonzero[i] && let hir::PatKind::Binding(_, id, _, None) = field.kind {
+            if divisors[i] && let hir::PatKind::Binding(_, id, _, None) = field.kind {
                 lanes[i] = Some(id);
             }
         }
     }
-    simple(body.value, 3, &lanes)
+    // Guarded AVX2 candidates need built-in arithmetic throughout the mapper.
+    simple(body.value, 3, &lanes, guarded_avx2.then(|| tcx.typeck(mapper)))
 }
 
 // Unrolling a mapper that only forwards its inputs to a noinline function

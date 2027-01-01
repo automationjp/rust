@@ -239,3 +239,73 @@ pub fn reversed(x: u32) -> u32 {
         .map(|(w, d)| (x / d % 10) * w)
         .sum()
 }
+
+pub fn guarded_decimal(x: u32) -> Option<u8> {
+    if x > 65535 {
+        return None;
+    }
+    let sum: u32 = [1000, 100, 10, 1]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(d, w)| (x / d % 10) * w)
+        .sum();
+    Some((sum % 17) as u8)
+}
+
+pub fn guarded_modulus(x: u32) -> Option<u8> {
+    if x > 65535 {
+        return None;
+    }
+    let sum: u32 = [4096, 256, 16, 1]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(d, w)| (x / d % 10) * w)
+        .sum();
+    Some((sum % 17) as u8)
+}
+
+pub fn guarded_five(x: u32) -> Option<u8> {
+    if x > 65535 {
+        return None;
+    }
+    let sum: u32 = [4096, 256, 16, 1, 1024]
+        .into_iter()
+        .zip([7, 5, 3, 1, 6])
+        .map(|(d, w)| (x / d % 16) * w)
+        .sum();
+    Some((sum % 17) as u8)
+}
+
+pub fn guarded_denominator(x: u32) -> Option<u8> {
+    if x > 65535 {
+        return None;
+    }
+    let sum: u32 = [1000, 100, 10, 1]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(d, w)| (x / d % 16) * w)
+        .sum();
+    Some((sum % 17) as u8)
+}
+
+impl std::ops::Shr<u32> for Sample {
+    type Output = u32;
+
+    #[inline(never)]
+    fn shr(self, shift: u32) -> u32 {
+        self.0 >> shift
+    }
+}
+
+pub fn guarded_operator(x: u32) -> Option<u8> {
+    if x > 65535 {
+        return None;
+    }
+    let sample = Sample(x);
+    let sum: u32 = [12u32, 8, 4, 0]
+        .into_iter()
+        .zip([7, 5, 3, 1])
+        .map(|(shift, w)| ((sample >> shift) & 15) * w)
+        .sum();
+    Some((sum % 17) as u8)
+}
