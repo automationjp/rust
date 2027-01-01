@@ -151,7 +151,8 @@ impl<'tcx> crate::MirPass<'tcx> for GVN {
             state.assign(local, opaque);
         }
 
-        for &bb in cfg_cache.reverse_postorder(&body.basic_blocks) {
+        let order = cfg_cache.reverse_postorder(&body.basic_blocks);
+        for &bb in order {
             let data = &mut body.basic_blocks.as_mut_preserves_cfg()[bb];
             state.visit_basic_block_data(bb, data);
         }
@@ -166,7 +167,7 @@ impl<'tcx> crate::MirPass<'tcx> for GVN {
         // When emitting storage statements, we want to retain the reused locals' storage statements,
         // as this enables better optimizations. For each local use location, we mark it for storage removal
         // only if it might be uninitialized at that point.
-        let storage_to_remove = if tcx.sess.emit_lifetime_markers() {
+        let (storage_to_remove, rewrite_blocks) = if tcx.sess.emit_lifetime_markers() {
             let maybe_uninit = MaybeUninitializedLocals
                 .iterate_to_fixpoint(tcx, body, Some("mir_opt::gvn"))
                 .into_results_cursor(body);
@@ -175,25 +176,42 @@ impl<'tcx> crate::MirPass<'tcx> for GVN {
                 reused_locals: &state.reused_locals,
                 storage_to_remove: DenseBitSet::new_empty(body.local_decls.len()),
                 maybe_uninit,
+                may_rewrite: false,
             };
 
             // The checker only accumulates a set over reachable blocks. The
             // fixpoint is already complete, so reuse the order cached above.
+            let mut candidates = SmallVec::<[BasicBlock; 8]>::new();
             for (bb, data) in traversal::reverse_postorder(body) {
+                storage_checker.may_rewrite = false;
                 storage_checker.visit_basic_block_data(bb, data);
+                if storage_checker.may_rewrite {
+                    candidates.push(bb);
+                }
             }
 
-            Some(storage_checker.storage_to_remove)
+            // StorageRemover also handles unreachable blocks. Only filter its
+            // worklist when we have checked every block.
+            let all_visited = order.len() == body.basic_blocks.len();
+            (Some(storage_checker.storage_to_remove), all_visited.then_some(candidates))
         } else {
-            None
+            (None, None)
         };
 
         // If None, remove the storage statements of all the reused locals.
         let storage_to_remove = storage_to_remove.as_ref().unwrap_or(&state.reused_locals);
         debug!(?storage_to_remove);
 
-        StorageRemover { tcx, reused_locals: &state.reused_locals, storage_to_remove }
-            .visit_body_preserves_cfg(body);
+        let mut remover =
+            StorageRemover { tcx, reused_locals: &state.reused_locals, storage_to_remove };
+        if let Some(blocks) = rewrite_blocks {
+            let data = body.basic_blocks.as_mut_preserves_cfg();
+            for bb in blocks {
+                remover.visit_basic_block_data(bb, &mut data[bb]);
+            }
+        } else {
+            remover.visit_body_preserves_cfg(body);
+        }
     }
 }
 
@@ -2573,11 +2591,25 @@ struct StorageChecker<'a, 'tcx> {
     reused_locals: &'a DenseBitSet<Local>,
     storage_to_remove: DenseBitSet<Local>,
     maybe_uninit: ResultsCursor<'a, 'tcx, MaybeUninitializedLocals>,
+    may_rewrite: bool,
 }
 
 impl<'a, 'tcx> Visitor<'tcx> for StorageChecker<'a, 'tcx> {
     fn visit_local(&mut self, local: Local, context: PlaceContext, location: Location) {
+        if !self.reused_locals.contains(local) {
+            return;
+        }
+
         match context {
+            // Keep marker sites even before a later use invalidates storage.
+            // Projected moves are reported as Projection, not Move.
+            PlaceContext::NonUse(NonUseContext::StorageLive | NonUseContext::StorageDead) => {
+                self.may_rewrite = true;
+                return;
+            }
+            PlaceContext::NonMutatingUse(
+                NonMutatingUseContext::Move | NonMutatingUseContext::Projection,
+            ) => self.may_rewrite = true,
             // These mutating uses do not require the local to be initialized,
             // so we cannot use our maybe-uninit check on them.
             // However, GVN doesn't introduce or move mutations,
@@ -2593,8 +2625,8 @@ impl<'a, 'tcx> Visitor<'tcx> for StorageChecker<'a, 'tcx> {
             PlaceContext::MutatingUse(_) | PlaceContext::NonMutatingUse(_) => {}
         }
 
-        // We only need to check reused locals which we haven't already removed storage for.
-        if !self.reused_locals.contains(local) || self.storage_to_remove.contains(local) {
+        // Once a use requires removal we can skip further dataflow queries.
+        if self.storage_to_remove.contains(local) {
             return;
         }
 
