@@ -626,9 +626,11 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
         let operation = self.get(value);
         // These result types cannot take the ZST shortcut below. If the first
         // required input already failed evaluation, avoid a layout query.
-        // In particular, do not skip an unevaluated lhs just because the rhs failed.
+        // Overflowing integer operations produce a tuple containing a bool,
+        // so their result cannot be zero-sized either.
         if matches!(ty.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_))
             || ty.is_any_ptr()
+            || matches!(operation, BinaryOp(op, ..) if op.is_overflowing())
         {
             match operation {
                 Projection(base, _)
@@ -638,6 +640,14 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                 | Cast { value: base, .. }
                 | RawPtr { pointer: base, .. }
                     if matches!(self.evaluated[base], Some(None)) =>
+                {
+                    return None;
+                }
+                // Evaluation visits the lhs first. A failed rhs can only
+                // short-circuit this step if the lhs was already evaluated.
+                BinaryOp(_, lhs, rhs)
+                    if self.evaluated[lhs].is_some()
+                        && matches!(self.evaluated[rhs], Some(None)) =>
                 {
                     return None;
                 }
