@@ -2540,7 +2540,8 @@ impl<'tcx> VnState<'_, '_, 'tcx> {
             return Some(Place::from(local));
         }
 
-        let mut projection = SmallVec::<[PlaceElem<'tcx>; 1]>::new();
+        // A field access through a reference needs both a dereference and a field.
+        let mut projection = SmallVec::<[PlaceElem<'tcx>; 2]>::new();
         loop {
             if let Value::Projection(pointer, proj) = self.get(index)
                 && (allow_complex_projection || proj.is_stable_offset())
