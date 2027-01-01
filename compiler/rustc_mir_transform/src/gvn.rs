@@ -1713,13 +1713,14 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
                     });
                 }
                 let max = self.unsigned_upper_bound(v, layout.size)?;
-                // For an AND with a constant, the bound is the mask itself.
+                // For AND and left shift the bound is also a bit mask.
                 // Other producers can set any low bit up to their upper bound.
-                let possible = if matches!(self.get(v), Value::BinaryOp(BinOp::BitAnd, ..)) {
-                    max
-                } else {
-                    u128::MAX.checked_shr(max.leading_zeros()).unwrap_or(0)
-                };
+                let possible =
+                    if matches!(self.get(v), Value::BinaryOp(BinOp::BitAnd | BinOp::Shl, ..)) {
+                        max
+                    } else {
+                        u128::MAX.checked_shr(max.leading_zeros()).unwrap_or(0)
+                    };
                 if possible & mask == possible {
                     if op == BinOp::BitAnd {
                         v
@@ -1890,15 +1891,16 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
 
     fn excludes_unsigned_value(&self, index: VnIndex, size: Size, candidate: u128) -> bool {
         match self.get(index) {
-            Value::BinaryOp(op @ (BinOp::BitAnd | BinOp::BitOr), x, y) => {
-                let Some(mask) = self.constant_bits(y).or_else(|| self.constant_bits(x)) else {
-                    return false;
-                };
-                // A sparse AND can never set a missing bit. An OR must set every mask bit.
-                if op == BinOp::BitAnd { candidate & !mask != 0 } else { mask & !candidate != 0 }
+            // A sparse AND or a left shift cannot set a missing bit.
+            Value::BinaryOp(BinOp::BitAnd | BinOp::Shl, ..) => {
+                self.unsigned_upper_bound(index, size).is_some_and(|mask| candidate & !mask != 0)
+            }
+            Value::BinaryOp(BinOp::BitOr, ..) => {
+                self.or_lower_bound(index).is_some_and(|mask| mask & !candidate != 0)
             }
             _ => {
-                candidate != 0 && self.unsigned_upper_bound(index, size).is_some_and(|m| m < candidate)
+                candidate != 0
+                    && self.unsigned_upper_bound(index, size).is_some_and(|m| m < candidate)
             }
         }
     }
@@ -1913,10 +1915,18 @@ impl<'body, 'a, 'tcx> VnState<'body, 'a, 'tcx> {
             Value::BinaryOp(BinOp::Div, _, divisor) => {
                 size.unsigned_int_max().checked_div(bits(divisor)?)
             }
-            Value::BinaryOp(BinOp::Shr, _, amount) => {
+            Value::BinaryOp(op @ (BinOp::Shl | BinOp::Shr), _, amount) => {
                 // Shift counts can have a different width and signedness.
                 let n = bits(amount)?;
-                (n < u128::from(size.bits())).then(|| size.unsigned_int_max() >> n)
+                if n >= u128::from(size.bits()) {
+                    return None;
+                }
+                // Left shifts discard high bits and clear the low n bits.
+                Some(if op == BinOp::Shl {
+                    size.truncate(u128::MAX << n)
+                } else {
+                    size.unsigned_int_max() >> n
+                })
             }
             Value::Cast { kind: CastKind::IntToInt, value } => {
                 let width = self.unsigned_width(self.ty(value))?;
