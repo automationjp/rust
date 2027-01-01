@@ -41,9 +41,8 @@ impl BorrowedLocals {
 pub(super) struct SsaLocals {
     /// Assignments to each local. This defines whether the local is SSA.
     assignments: IndexVec<Local, Set1<DefLocation>>,
-    /// We visit the body in reverse postorder, to ensure each local is assigned before it is used.
-    /// We remember the order in which we saw the assignments to compute the SSA values in a single
-    /// pass.
+    /// SSA assignment statements in reverse postorder. Arguments and call
+    /// returns can be copy sources but have no rvalue to process.
     assignment_order: Vec<Local>,
     /// Copy equivalence classes between locals. See `copy_classes` for documentation.
     copy_classes: IndexVec<Local, Local>,
@@ -131,9 +130,6 @@ impl<'a, 'tcx> SsaVisitor<'a, 'tcx> {
 
         for local in body.args_iter() {
             visitor.assignments[local] = Set1::One(DefLocation::Argument);
-            if let Some(order) = &mut visitor.assignment_order {
-                order.push(local);
-            }
         }
 
         // For SSA assignments, a RPO visit will see the assignment before it sees any use.
@@ -177,7 +173,7 @@ impl SsaLocals {
         typing_env: ty::TypingEnv<'tcx>,
         mut direct_uses: Option<&mut IndexSlice<Local, u32>>,
     ) -> SsaLocals {
-        let mut assignment_order = Vec::with_capacity(body.local_decls.len());
+        let mut assignment_order = Vec::with_capacity(body.local_decls.len() - body.arg_count);
         let SsaVisitor { assignments, borrowed_locals, .. } = SsaVisitor::collect(
             tcx,
             body,
@@ -345,7 +341,7 @@ impl<'tcx> Visitor<'tcx> for SsaVisitor<'_, 'tcx> {
         {
             self.assignments[local].insert(location);
             if let Some(order) = &mut self.assignment_order
-                && let Set1::One(_) = self.assignments[local]
+                && let Set1::One(DefLocation::Assignment(_)) = self.assignments[local]
             {
                 // Only record if SSA-like, to avoid growing the vector needlessly.
                 order.push(local);
