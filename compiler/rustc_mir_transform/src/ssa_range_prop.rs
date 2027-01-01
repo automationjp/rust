@@ -505,7 +505,21 @@ fn division_range(op: BinOp, a: WrappingRange, b: WrappingRange) -> Option<Wrapp
     match op {
         BinOp::Div => Some(WrappingRange { start: a.start / b.end, end: a.end / b.start }),
         BinOp::Rem if a.end < b.start => Some(a),
-        BinOp::Rem => Some(WrappingRange { start: 0, end: a.end.min(b.end - 1) }),
+        BinOp::Rem => {
+            // If even the extreme quotients agree, every remainder has
+            // the form x - q*y with the same q. In particular q*b.end
+            // is at most a.start, so neither product can overflow.
+            if a.start >= b.end {
+                let q = a.start / b.end;
+                if q == a.end / b.start {
+                    return Some(WrappingRange {
+                        start: a.start - q * b.end,
+                        end: a.end - q * b.start,
+                    });
+                }
+            }
+            Some(WrappingRange { start: 0, end: a.end.min(b.end - 1) })
+        }
         _ => None,
     }
 }
