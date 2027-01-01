@@ -61,8 +61,20 @@ impl<'tcx> crate::MirPass<'tcx> for CopyProp {
             }
         }
 
-        // Keep the head's storage markers unless a use might precede initialization.
-        let storage_to_remove = if let Some(storage_to_remove) = storage_to_remove {
+        // The checker only changes which StorageLive/Dead statements we remove.
+        // If no unified head has a marker left to decide, using `unified` directly
+        // has the same effect. StorageAlloc is handled independently by Replacer.
+        let storage_to_remove = if let Some(storage_to_remove) = storage_to_remove
+            && body.basic_blocks.iter().any(|data| {
+                data.statements.iter().any(|stmt| {
+                    matches!(
+                        stmt.kind,
+                        StatementKind::StorageLive(local) | StatementKind::StorageDead(local)
+                            if unified.contains(local) && !storage_to_remove.contains(local)
+                    )
+                })
+            })
+        {
             let maybe_uninit = MaybeUninitializedLocals
                 .iterate_to_fixpoint(tcx, body, Some("mir_opt::copy_prop"))
                 .into_results_cursor(body);
