@@ -170,19 +170,6 @@ impl SsaLocals {
         self.direct_uses[local]
     }
 
-    #[inline]
-    pub(super) fn assignment_dominates(
-        &self,
-        dominators: &Dominators<BasicBlock>,
-        local: Local,
-        location: Location,
-    ) -> bool {
-        match self.assignments[local] {
-            Set1::One(def) => def.dominates(location, dominators),
-            _ => false,
-        }
-    }
-
     pub(super) fn assignments<'a, 'tcx>(
         &'a self,
         body: &'a Body<'tcx>,
