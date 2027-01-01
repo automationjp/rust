@@ -260,6 +260,25 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             return (range.start <= range.end && range.end <= max).then_some((input, range, false));
         }
         let Rvalue::BinaryOp(op, args) = rhs else { return None };
+        if !self.ranges.is_empty()
+            && matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitOr | BinOp::BitXor | BinOp::BitAnd
+            )
+            && let (Some(left), Some(right)) = (args.0.place(), args.1.place())
+        {
+            let ty = self.local_decls[left.as_local()?].ty;
+            let ty::Uint(uint) = ty.kind() else { return None };
+            if ty != self.local_decls[right.as_local()?].ty {
+                return None;
+            }
+            let a = self.get_range(&left, location)?;
+            let b = self.get_range(&right, location)?;
+            let width =
+                uint.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+            let max = rustc_abi::Size::from_bits(width).unsigned_int_max();
+            return Some((left, pair_range(*op, a, b, max)?, false));
+        }
         if matches!(
             op,
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::BitOr | BinOp::BitXor
@@ -270,21 +289,6 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             let (operand, constant, constant_left) = match args.as_ref() {
                 (x, Operand::Constant(c)) => (x, c.const_, false),
                 (Operand::Constant(c), x) => (x, c.const_, true),
-                (x, y) if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul) => {
-                    let (left, right) = (x.place()?, y.place()?);
-                    let ty = self.local_decls[left.as_local()?].ty;
-                    let ty::Uint(uint) = ty.kind() else { return None };
-                    if ty != self.local_decls[right.as_local()?].ty {
-                        return None;
-                    }
-                    let a = self.get_range(&left, location)?;
-                    let b = self.get_range(&right, location)?;
-                    let width = uint
-                        .bit_width()
-                        .unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
-                    let max = rustc_abi::Size::from_bits(width).unsigned_int_max();
-                    return Some((left, pair_range(*op, a, b, max)?, false));
-                }
                 _ => return None,
             };
             // Only SSA places are in the range map. A temporary such as
@@ -482,6 +486,25 @@ fn pair_range(op: BinOp, a: WrappingRange, b: WrappingRange, max: u128) -> Optio
         BinOp::Add => (a.start.checked_add(b.start)?, a.end.checked_add(b.end)?),
         BinOp::Sub => (a.start.checked_sub(b.end)?, a.end.checked_sub(b.start)?),
         BinOp::Mul => (a.start.checked_mul(b.start)?, a.end.checked_mul(b.end)?),
+        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+            // Only the common prefixes are fixed. Applying a bitwise
+            // operator just to the endpoints can miss interior extrema.
+            let va = variable_bits(a.start, a.end);
+            let vb = variable_bits(b.start, b.end);
+            let fixed_a = a.start & !va;
+            let fixed_b = b.start & !vb;
+            let high_a = a.start | va;
+            let high_b = b.start | vb;
+            match op {
+                BinOp::BitAnd => (fixed_a & fixed_b, (high_a & high_b).min(a.end).min(b.end)),
+                BinOp::BitOr => ((fixed_a | fixed_b).max(a.start).max(b.start), high_a | high_b),
+                _ => {
+                    let variable = va | vb;
+                    let bits = a.start ^ b.start;
+                    (bits & !variable, bits | variable)
+                }
+            }
+        }
         _ => return None,
     };
     (end <= max).then_some(WrappingRange { start, end })
