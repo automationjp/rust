@@ -52,3 +52,31 @@ pub fn live(x: u32) -> u32 {
         }
     }
 }
+
+// CHECK-LABEL: fn copied(
+// CHECK: _0 = copy (*_1);
+#[custom_mir(dialect = "runtime", phase = "post-cleanup")]
+pub fn copied(x: &u32) -> u32 {
+    mir! {
+        let r: &u32;
+        {
+            r = Move(x);
+            RET = *r;
+            Return()
+        }
+    }
+}
+
+// CHECK-LABEL: fn raw(
+// CHECK: _0 = copy _1;
+#[custom_mir(dialect = "runtime", phase = "post-cleanup")]
+pub fn raw(x: u32) -> u32 {
+    mir! {
+        let p: *const u32;
+        {
+            p = &raw const x;
+            RET = *p;
+            Return()
+        }
+    }
+}

@@ -81,7 +81,9 @@ impl<'tcx> crate::MirPass<'tcx> for ReferencePropagation {
     #[instrument(level = "trace", skip(self, tcx, body))]
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         debug!(def_id = ?body.source.def_id());
-        move_to_copy_pointers(tcx, body);
+        if !move_to_copy_pointers(tcx, body) {
+            return;
+        }
         while propagate_ssa(tcx, body) {}
     }
 }
@@ -91,13 +93,20 @@ impl<'tcx> crate::MirPass<'tcx> for ReferencePropagation {
 /// pointee (Miri always considers the place deinitialized). CopyProp has a similar trick to
 /// turn [`Operand::Move`] into [`Operand::Copy`] when required for an optimization, but in this
 /// pass we just turn all moves of pointers into copies because pointers should be by-value anyway.
-fn move_to_copy_pointers<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
-    let mut visitor = MoveToCopyVisitor { tcx, local_decls: &body.local_decls };
+fn move_to_copy_pointers<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) -> bool {
+    let mut visitor = MoveToCopyVisitor {
+        tcx,
+        local_decls: &body.local_decls,
+        has_candidate: false,
+    };
     for (bb, data) in body.basic_blocks.as_mut_preserves_cfg().iter_enumerated_mut() {
         visitor.visit_basic_block_data(bb, data);
     }
 
+    return visitor.has_candidate;
+
     struct MoveToCopyVisitor<'a, 'tcx> {
+        has_candidate: bool,
         tcx: TyCtxt<'tcx>,
         local_decls: &'a IndexVec<Local, LocalDecl<'tcx>>,
     }
@@ -105,6 +114,29 @@ fn move_to_copy_pointers<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
     impl<'a, 'tcx> MutVisitor<'tcx> for MoveToCopyVisitor<'a, 'tcx> {
         fn tcx(&self) -> TyCtxt<'tcx> {
             self.tcx
+        }
+
+        fn visit_assign(
+            &mut self,
+            place: &mut Place<'tcx>,
+            rvalue: &mut Rvalue<'tcx>,
+            loc: Location,
+        ) {
+            // Only the assignments handled in compute_replacement can establish
+            // a target. Keep converting moves even after finding a candidate.
+            if !self.has_candidate
+                && let Some(local) = place.as_local()
+                && self.local_decls[local].ty.is_any_ptr()
+            {
+                self.has_candidate = match rvalue {
+                    Rvalue::Ref(..) | Rvalue::RawPtr(..) => true,
+                    Rvalue::Use(Operand::Copy(rhs) | Operand::Move(rhs), _) => {
+                        rhs.as_local().is_some()
+                    }
+                    _ => false,
+                };
+            }
+            self.super_assign(place, rvalue, loc);
         }
 
         fn visit_operand(&mut self, operand: &mut Operand<'tcx>, loc: Location) {
