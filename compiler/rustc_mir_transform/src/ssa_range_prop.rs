@@ -175,7 +175,8 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             }
             _ => return,
         };
-        let Some((test, rhs)) = data.statements.last().and_then(|stmt| stmt.kind.as_assign()) else {
+        let Some((test, rhs)) = data.statements.last().and_then(|stmt| stmt.kind.as_assign())
+        else {
             return;
         };
         if test.as_local().is_none() || discr.place() != Some(*test) || !self.is_ssa(*test) {
@@ -310,6 +311,25 @@ impl<'tcx, 'body, 'a> RangeSet<'tcx, 'body, 'a> {
             };
             return Some((input, range, false));
         }
+        if matches!(op, BinOp::Div | BinOp::Rem)
+            && let (Some(left), Some(right)) = (args.0.place(), args.1.place())
+        {
+            // A bounded divisor is enough to bound a remainder even when
+            // nothing is known about the dividend. Keep both operands and
+            // the division-by-zero check intact.
+            let divisor = self.get_range(&right, location)?;
+            let ty = self.local_decls[right.as_local()?].ty;
+            let ty::Uint(uint) = ty.kind() else { return None };
+            if ty != self.local_decls[left.as_local()?].ty {
+                return None;
+            }
+            let dividend = self.get_range(&left, location).unwrap_or_else(|| {
+                let width =
+                    uint.bit_width().unwrap_or_else(|| self.tcx.data_layout.pointer_size().bits());
+                WrappingRange::full(rustc_abi::Size::from_bits(width))
+            });
+            return Some((left, division_range(*op, dividend, divisor)?, false));
+        }
         if !matches!(op, BinOp::Rem | BinOp::Div | BinOp::BitAnd | BinOp::Shr) {
             return None;
         }
@@ -437,6 +457,20 @@ fn narrow_range(prior: Option<WrappingRange>, next: WrappingRange) -> Option<Wra
     (start <= end).then_some(WrappingRange { start, end })
 }
 
+// Unsigned division increases with the dividend and decreases with the
+// divisor. Remainders can wrap at any multiple, so do not divide endpoints.
+fn division_range(op: BinOp, a: WrappingRange, b: WrappingRange) -> Option<WrappingRange> {
+    if b.start == 0 || b.start > b.end || a.start > a.end {
+        return None;
+    }
+    match op {
+        BinOp::Div => Some(WrappingRange { start: a.start / b.end, end: a.end / b.start }),
+        BinOp::Rem if a.end < b.start => Some(a),
+        BinOp::Rem => Some(WrappingRange { start: 0, end: a.end.min(b.end - 1) }),
+        _ => None,
+    }
+}
+
 // Two independently bounded indices, such as a row offset and a column.
 // Keep the operation and its moves. Reject any possible wrap, including
 // arithmetic overflowing u128 while computing the bound itself.
@@ -494,9 +528,7 @@ fn offset_range(
             let last = end.checked_mul(n)?;
             (last <= max).then_some(WrappingRange { start: start * n, end: last })
         }
-        BinOp::Add if end <= max - n => {
-            Some(WrappingRange { start: start + n, end: end + n })
-        }
+        BinOp::Add if end <= max - n => Some(WrappingRange { start: start + n, end: end + n }),
         BinOp::Sub if constant_left && end <= n => {
             Some(WrappingRange { start: n - end, end: n - start })
         }
@@ -539,9 +571,7 @@ fn index_range(
             }
             Some((WrappingRange { start: 0, end: max }, false))
         }
-        BinOp::Div if n != 0 => {
-            Some((WrappingRange { start: start / n, end: end / n }, n == 1))
-        }
+        BinOp::Div if n != 0 => Some((WrappingRange { start: start / n, end: end / n }, n == 1)),
         // Never mask an invalid count. Negative signed counts read as unsigned
         // bits are at least 128, outside every supported left operand width.
         BinOp::Shr if n < u128::from(width) => {
