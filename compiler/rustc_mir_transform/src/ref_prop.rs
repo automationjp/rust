@@ -197,9 +197,9 @@ fn compute_replacement<'tcx>(
 
     // Map for each local to the pointee.
     let mut targets = IndexVec::from_elem(Value::Unknown, &body.local_decls);
-    // Set of locals for which we will remove their storage statement. This is useful for
-    // reborrowed references.
-    let mut storage_to_remove = DenseBitSet::new_empty(body.local_decls.len());
+    // Only reborrows need to remove storage markers. Defer the bitset until
+    // the first such replacement, including those found while collapsing chains.
+    let mut storage_to_remove = None;
 
     // Only mutable pointers need a whole-body check of their copy classes.
     let mut replaceable = None;
@@ -243,7 +243,9 @@ fn compute_replacement<'tcx>(
         if target.is_indirect_first_projection() {
             // We are creating a reborrow. As `place.local` is a reference, removing the storage
             // statements should not make it much harder for LLVM to optimize.
-            storage_to_remove.insert(target.local);
+            storage_to_remove
+                .get_or_insert_with(|| DenseBitSet::new_empty(body.local_decls.len()))
+                .insert(target.local);
             true
         } else if always_live_locals.contains(target.local) {
             true
@@ -331,7 +333,7 @@ fn compute_replacement<'tcx>(
     // Without a known target neither the finder nor the rewrite visitor
     // can change the body, including debug references and storage markers.
     if targets.iter().all(|target| matches!(target, Value::Unknown)) {
-        debug_assert!(storage_to_remove.is_empty());
+        debug_assert!(storage_to_remove.is_none());
         return None;
     }
 
@@ -434,7 +436,7 @@ struct Replacer<'tcx> {
     tcx: TyCtxt<'tcx>,
     targets: IndexVec<Local, Value<'tcx>>,
     remap_var_debug_infos: Option<IndexVec<Local, Option<Local>>>,
-    storage_to_remove: DenseBitSet<Local>,
+    storage_to_remove: Option<DenseBitSet<Local>>,
     allowed_replacements: FxHashSet<(Local, Location)>,
     any_replacement: bool,
 }
@@ -514,7 +516,7 @@ impl<'tcx> MutVisitor<'tcx> for Replacer<'tcx> {
     fn visit_statement(&mut self, stmt: &mut Statement<'tcx>, loc: Location) {
         match stmt.kind {
             StatementKind::StorageLive(l) | StatementKind::StorageDead(l)
-                if self.storage_to_remove.contains(l) =>
+                if self.storage_to_remove.as_ref().is_some_and(|locals| locals.contains(l)) =>
             {
                 stmt.make_nop();
             }
