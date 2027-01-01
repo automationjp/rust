@@ -349,7 +349,7 @@ fn compute_replacement<'tcx>(
     return Some(Replacer {
         tcx,
         targets: finder.targets,
-        remap_var_debug_infos: IndexVec::from_elem(None, body.local_decls()),
+        remap_var_debug_infos: None,
         storage_to_remove,
         allowed_replacements,
         any_replacement: false,
@@ -429,7 +429,7 @@ fn fully_replaceable_locals(ssa: &SsaLocals) -> DenseBitSet<Local> {
 struct Replacer<'tcx> {
     tcx: TyCtxt<'tcx>,
     targets: IndexVec<Local, Value<'tcx>>,
-    remap_var_debug_infos: IndexVec<Local, Option<Local>>,
+    remap_var_debug_infos: Option<IndexVec<Local, Option<Local>>>,
     storage_to_remove: DenseBitSet<Local>,
     allowed_replacements: FxHashSet<(Local, Location)>,
     any_replacement: bool,
@@ -454,7 +454,11 @@ impl<'tcx> MutVisitor<'tcx> for Replacer<'tcx> {
                 new_local = target.local;
             }
             if place.local != new_local {
-                self.remap_var_debug_infos[place.local] = Some(new_local);
+                // Only a remapped variable can affect a subsequent dead assignment.
+                let remap = self
+                    .remap_var_debug_infos
+                    .get_or_insert_with(|| IndexVec::from_elem(None, &self.targets));
+                remap[place.local] = Some(new_local);
                 place.local = new_local;
 
                 self.any_replacement = true;
@@ -471,7 +475,9 @@ impl<'tcx> MutVisitor<'tcx> for Replacer<'tcx> {
         location: Location,
     ) {
         let StmtDebugInfo::DeadAssign((place, _)) = stmt_debuginfo;
-        if let Some(target) = self.remap_var_debug_infos[place.local] {
+        if let Some(remap) = &self.remap_var_debug_infos
+            && let Some(target) = remap[place.local]
+        {
             place.local = target;
             self.any_replacement = true;
         }
